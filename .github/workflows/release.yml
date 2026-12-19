@@ -1,0 +1,151 @@
+# Publishes a release when a version tag (v1.2.3) is pushed.
+#
+# Builds OmniGear on Windows, packs it with Velopack (Setup.exe, full and
+# delta update packages) with this version's CHANGELOG.md section as the
+# release notes, and uploads everything to GitHub Releases, where
+# the app's "Check for updates" button looks for it. How to cut a release:
+# docs/RELEASING.md.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# No permissions by default; the release job asks for what it needs.
+permissions: {}
+
+# Never run two releases at the same time.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must equal the `velopack` version in Cargo.toml.
+  VPK_VERSION: 1.2.161
+  # The Velopack package id. Never change it after the first release:
+  # installed copies only accept updates with the same id.
+  PACK_ID: OmniGear
+  # This version's section of CHANGELOG.md, written by "Extract release
+  # notes" and used by "Pack" and "Set release notes".
+  NOTES_FILE: target/release-notes.md
+
+jobs:
+  release:
+    name: build, pack and upload (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # Creating a GitHub release needs write access to the repository contents.
+    permissions:
+      contents: write # create the release and upload its files
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Fails when the tag does not match the version in Cargo.toml, or the
+      # app would look for updates in a different repository.
+      - name: Check tag and repository
+        id: version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'omnigear-app').version
+          if ($TAG -ne "v$version") {
+            Write-Error "tag $TAG does not match the workspace version $version (expected v$version)"
+            exit 1
+          }
+          $url = "https://github.com/$REPOSITORY"
+          if (-not (Select-String -Path crates/omnigear-app/src/updates.rs -SimpleMatch "`"$url`"" -Quiet)) {
+            Write-Error "REPOSITORY_URL in crates/omnigear-app/src/updates.rs is not $url"
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # The reviewed CHANGELOG.md section of this version becomes the
+      # release notes: the GitHub Release text and the notes inside the
+      # Velopack package (the app can show them as "What's new"). A missing
+      # or empty section stops the release: the changelog was not written
+      # and reviewed before tagging (docs/RELEASING.md). The file goes to
+      # target/, not publish/, because Velopack packs all of publish/.
+      - name: Extract release notes
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $heading = "## [$env:VERSION]"
+          $notes = [System.Collections.Generic.List[string]]::new()
+          $inside = $false
+          foreach ($line in Get-Content CHANGELOG.md -Encoding utf8) {
+            if ($line.StartsWith('## [')) {
+              if ($inside) { break }
+              $inside = $line -eq $heading -or $line.StartsWith("$heading ")
+              continue
+            }
+            if ($inside) { $notes.Add($line) }
+          }
+          $text = ($notes -join "`n").Trim()
+          if (-not $text) {
+            Write-Error "CHANGELOG.md has no section '$heading' with text. Generate it with git-cliff, review it and commit it before tagging (docs/RELEASING.md)."
+            exit 1
+          }
+          New-Item -ItemType Directory -Force (Split-Path $env:NOTES_FILE) | Out-Null
+          Set-Content -Path $env:NOTES_FILE -Value $text -Encoding utf8NoBOM
+
+      # rustup is preinstalled; this installs the toolchain of
+      # rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked -p omnigear-app
+
+      # Velopack packs a whole folder; only the app goes into the installer.
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force publish | Out-Null
+          Copy-Item target/release/omnigear-app.exe publish/
+
+      - name: Install vpk
+        run: dotnet tool install --global vpk --version "$env:VPK_VERSION"
+
+      # The previous release lets vpk build a small delta update. The very
+      # first release has nothing to download, so this step may fail.
+      - name: Download previous release
+        continue-on-error: true
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: vpk download github --repoUrl "https://github.com/$env:REPOSITORY" --token "$env:GITHUB_TOKEN"
+
+      # --icon gives Setup.exe and Update.exe the app icon (scripts/icon.ps1).
+      - name: Pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: vpk pack --packId "$env:PACK_ID" --packVersion "$env:VERSION" --packDir publish --mainExe omnigear-app.exe --packTitle OmniGear --icon assets/icon/omnigear.ico --releaseNotes "$env:NOTES_FILE"
+
+      - name: Upload to GitHub Releases
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: vpk upload github --repoUrl "https://github.com/$env:REPOSITORY" --token "$env:GITHUB_TOKEN" --publish --tag "$env:TAG" --releaseName "OmniGear $env:VERSION"
+
+      # The Velopack docs do not say whether `vpk upload github` fills the
+      # release text, so set it explicitly from the same notes. gh is
+      # preinstalled on GitHub runners and reads the token from GH_TOKEN.
+      - name: Set release notes
+        env:
+          REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$env:TAG" --repo "$env:REPOSITORY" --notes-file "$env:NOTES_FILE"

@@ -1,0 +1,11 @@
+# Store and check out text files with LF everywhere, also on Windows.
+# This keeps rustfmt and shell scripts happy across Windows and Linux.
+* text=auto eol=lf
+
+# PowerShell scripts work with LF too; keep them consistent.
+*.ps1 text eol=lf
+*.sh text eol=lf
+
+# Generated images (scripts/icon.ps1): never touch their bytes.
+*.ico binary
+*.png binary

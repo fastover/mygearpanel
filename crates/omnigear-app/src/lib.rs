@@ -1,0 +1,51 @@
+//! The OmniGear desktop app, without its window.
+//!
+//! Everything here is plain safe Rust and unit tested on any OS:
+//!
+//! - [`app`]: model, messages, `update` and the main page,
+//! - [`gallery`]: the `--gallery` page showing every widget,
+//! - [`options`]: command line options,
+//! - [`updates`]: the update check against GitHub Releases.
+//!
+//! `main.rs` starts Velopack, parses the options and hands the model,
+//! `update` and `view` to `omnigear_win::run_app` (or renders a screenshot
+//! with `omnigear_win::render_to_png`).
+
+#![forbid(unsafe_code)]
+
+use std::thread;
+
+use omnigear_ui::Proxy;
+
+use crate::app::Msg;
+
+pub mod app;
+pub mod gallery;
+pub mod options;
+pub mod updates;
+
+/// Resource id of the app icon in `omnigear-app.exe`.
+///
+/// It must match the `ICON` line of `omnigear-app.rc`, which `build.rs`
+/// embeds. Explorer shows the icon with the lowest id, so it is 1.
+pub const ICON_RESOURCE_ID: u16 = 1;
+
+/// Checks for updates on a worker thread and sends
+/// [`Msg::UpdateChecked`] through `proxy` when done.
+///
+/// The check waits for the network, so it must not block the UI thread.
+pub fn start_update_check(proxy: &Proxy<Msg>) {
+    let worker_proxy = proxy.clone();
+    let spawned = thread::Builder::new()
+        .name("update-check".to_owned())
+        .spawn(move || {
+            let result = updates::check_for_updates().map_err(|err| err.to_string());
+            // Fails only if the window was closed meanwhile.
+            let _ = worker_proxy.send(Msg::UpdateChecked(result));
+        });
+    if let Err(err) = spawned {
+        let _ = proxy.send(Msg::UpdateChecked(Err(format!(
+            "cannot start a thread: {err}"
+        ))));
+    }
+}

@@ -1,0 +1,429 @@
+//! The drawing API: the only way widgets put pixels on the screen.
+//!
+//! [`Canvas`] is a small set of vector operations (rounded rectangles,
+//! lines, arcs, text, icons). The Windows backend implements it with
+//! Direct2D and DirectWrite; [`RecordingCanvas`] implements it by recording
+//! every call, so tests can check what a widget draws without a window.
+//!
+//! All coordinates are in DIPs (see [`crate::geometry`]).
+
+use crate::geometry::{Point, Rect, Size};
+use crate::theme::{Color, Glyph};
+
+/// How heavy text is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FontWeight {
+    /// Normal text (400).
+    #[default]
+    Regular,
+    /// Titles and selected controls (600).
+    Semibold,
+    /// Big numbers (700).
+    Bold,
+}
+
+/// Horizontal alignment of text inside its rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextAlign {
+    /// Left.
+    #[default]
+    Start,
+    /// Centered.
+    Center,
+    /// Right.
+    End,
+}
+
+/// How a run of text looks.
+///
+/// Get one from [`Theme::text_style`](crate::Theme::text_style) instead of
+/// building it by hand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    /// Font size in DIPs.
+    pub size: f32,
+    /// Font weight.
+    pub weight: FontWeight,
+    /// Text color.
+    pub color: Color,
+    /// Horizontal alignment.
+    pub align: TextAlign,
+}
+
+impl TextStyle {
+    /// Returns the same style with alignment `align`.
+    #[must_use]
+    pub const fn aligned(self, align: TextAlign) -> Self {
+        Self { align, ..self }
+    }
+}
+
+/// A dash pattern: `on` DIPs drawn, then `off` DIPs left out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dash {
+    /// Length of each dash.
+    pub on: f32,
+    /// Length of each gap.
+    pub off: f32,
+}
+
+/// How a line or outline is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stroke {
+    /// Line color.
+    pub color: Color,
+    /// Line width in DIPs.
+    pub width: f32,
+    /// Dash pattern; `None` draws a solid line.
+    pub dash: Option<Dash>,
+    /// Whether line ends are rounded (otherwise they are cut flat).
+    pub round_caps: bool,
+}
+
+impl Stroke {
+    /// Creates a solid stroke with flat ends.
+    #[must_use]
+    pub const fn solid(color: Color, width: f32) -> Self {
+        Self {
+            color,
+            width,
+            dash: None,
+            round_caps: false,
+        }
+    }
+
+    /// Returns the same stroke with rounded ends.
+    #[must_use]
+    pub const fn rounded(self) -> Self {
+        Self {
+            round_caps: true,
+            ..self
+        }
+    }
+
+    /// Returns the same stroke with a dash pattern.
+    #[must_use]
+    pub const fn dashed(self, dash: Dash) -> Self {
+        Self {
+            dash: Some(dash),
+            ..self
+        }
+    }
+}
+
+/// A color that changes linearly from `start` to `end`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearGradient {
+    /// Where the gradient has color `from`.
+    pub start: Point,
+    /// Where the gradient has color `to`.
+    pub end: Point,
+    /// Color at `start` and before it.
+    pub from: Color,
+    /// Color at `end` and after it.
+    pub to: Color,
+}
+
+/// What the inside of a shape is painted with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fill {
+    /// One color.
+    Solid(Color),
+    /// A linear gradient.
+    Gradient(LinearGradient),
+}
+
+/// Measures text. Layout needs this before anything is drawn.
+pub trait TextMeasure {
+    /// Returns the size of `text` in `style` when wrapped at `max_width`.
+    fn measure_text(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Size;
+}
+
+/// A surface widgets draw on.
+pub trait Canvas: TextMeasure {
+    /// Fills a rectangle with corners of radius `radius` (0 for sharp).
+    fn fill_rect(&mut self, rect: Rect, radius: f32, fill: Fill);
+
+    /// Draws the outline of a rectangle with corners of radius `radius`.
+    ///
+    /// The line is centred on the rectangle's edge.
+    fn stroke_rect(&mut self, rect: Rect, radius: f32, stroke: Stroke);
+
+    /// Draws a straight line.
+    fn line(&mut self, from: Point, to: Point, stroke: Stroke);
+
+    /// Draws connected straight lines through `points`.
+    fn polyline(&mut self, points: &[Point], stroke: Stroke);
+
+    /// Draws part of a circle.
+    ///
+    /// Angles are in degrees, clockwise, with 0 at the top ("12 o'clock").
+    /// A `sweep_degrees` of 360 or more draws the full circle.
+    fn arc(
+        &mut self,
+        center: Point,
+        radius: f32,
+        start_degrees: f32,
+        sweep_degrees: f32,
+        stroke: Stroke,
+    );
+
+    /// Draws `text` inside `rect`, wrapped at its width and centred
+    /// vertically.
+    fn text(&mut self, text: &str, rect: Rect, style: &TextStyle);
+
+    /// Draws an icon of `size` DIPs, centred in `rect`.
+    fn icon(&mut self, glyph: Glyph, rect: Rect, size: f32, color: Color);
+}
+
+/// One call made on a [`RecordingCanvas`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawCall {
+    /// [`Canvas::fill_rect`].
+    FillRect {
+        /// Rectangle.
+        rect: Rect,
+        /// Corner radius.
+        radius: f32,
+        /// Paint.
+        fill: Fill,
+    },
+    /// [`Canvas::stroke_rect`].
+    StrokeRect {
+        /// Rectangle.
+        rect: Rect,
+        /// Corner radius.
+        radius: f32,
+        /// Line.
+        stroke: Stroke,
+    },
+    /// [`Canvas::line`].
+    Line {
+        /// Start.
+        from: Point,
+        /// End.
+        to: Point,
+        /// Line.
+        stroke: Stroke,
+    },
+    /// [`Canvas::polyline`].
+    Polyline {
+        /// Corner points.
+        points: Vec<Point>,
+        /// Line.
+        stroke: Stroke,
+    },
+    /// [`Canvas::arc`].
+    Arc {
+        /// Circle center.
+        center: Point,
+        /// Circle radius.
+        radius: f32,
+        /// Start angle in degrees.
+        start_degrees: f32,
+        /// Sweep in degrees.
+        sweep_degrees: f32,
+        /// Line.
+        stroke: Stroke,
+    },
+    /// [`Canvas::text`].
+    Text {
+        /// The text.
+        text: String,
+        /// Where it is drawn.
+        rect: Rect,
+        /// How it looks.
+        style: TextStyle,
+    },
+    /// [`Canvas::icon`].
+    Icon {
+        /// The icon.
+        glyph: Glyph,
+        /// Where it is drawn.
+        rect: Rect,
+        /// Its size.
+        size: f32,
+        /// Its color.
+        color: Color,
+    },
+}
+
+/// A [`Canvas`] that records calls instead of drawing, for tests.
+///
+/// Text is measured with a simple estimate (every character is half as wide
+/// as the font size), so layouts are deterministic on every machine.
+#[derive(Debug, Default)]
+pub struct RecordingCanvas {
+    calls: Vec<DrawCall>,
+}
+
+impl RecordingCanvas {
+    /// Creates an empty recording.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns every call made so far, in order.
+    #[must_use]
+    pub fn calls(&self) -> &[DrawCall] {
+        &self.calls
+    }
+
+    /// Returns the strings drawn with [`Canvas::text`], in order.
+    #[must_use]
+    pub fn texts(&self) -> Vec<&str> {
+        self.calls
+            .iter()
+            .filter_map(|call| match call {
+                DrawCall::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns the colors of every [`Canvas::fill_rect`] with a solid fill.
+    #[must_use]
+    pub fn fill_colors(&self) -> Vec<Color> {
+        self.calls
+            .iter()
+            .filter_map(|call| match call {
+                DrawCall::FillRect {
+                    fill: Fill::Solid(color),
+                    ..
+                } => Some(*color),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl TextMeasure for RecordingCanvas {
+    fn measure_text(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Size {
+        let char_count = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        let line_height = style.size * 1.25;
+        let width = f32::from(char_count) * style.size * 0.5;
+        if max_width > 0.0 && width > max_width {
+            let lines = (width / max_width).ceil();
+            Size::new(max_width, lines * line_height)
+        } else {
+            Size::new(width, line_height)
+        }
+    }
+}
+
+impl Canvas for RecordingCanvas {
+    fn fill_rect(&mut self, rect: Rect, radius: f32, fill: Fill) {
+        self.calls.push(DrawCall::FillRect { rect, radius, fill });
+    }
+
+    fn stroke_rect(&mut self, rect: Rect, radius: f32, stroke: Stroke) {
+        self.calls.push(DrawCall::StrokeRect {
+            rect,
+            radius,
+            stroke,
+        });
+    }
+
+    fn line(&mut self, from: Point, to: Point, stroke: Stroke) {
+        self.calls.push(DrawCall::Line { from, to, stroke });
+    }
+
+    fn polyline(&mut self, points: &[Point], stroke: Stroke) {
+        self.calls.push(DrawCall::Polyline {
+            points: points.to_vec(),
+            stroke,
+        });
+    }
+
+    fn arc(
+        &mut self,
+        center: Point,
+        radius: f32,
+        start_degrees: f32,
+        sweep_degrees: f32,
+        stroke: Stroke,
+    ) {
+        self.calls.push(DrawCall::Arc {
+            center,
+            radius,
+            start_degrees,
+            sweep_degrees,
+            stroke,
+        });
+    }
+
+    fn text(&mut self, text: &str, rect: Rect, style: &TextStyle) {
+        self.calls.push(DrawCall::Text {
+            text: text.to_owned(),
+            rect,
+            style: *style,
+        });
+    }
+
+    fn icon(&mut self, glyph: Glyph, rect: Rect, size: f32, color: Color) {
+        self.calls.push(DrawCall::Icon {
+            glyph,
+            rect,
+            size,
+            color,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn style() -> TextStyle {
+        TextStyle {
+            size: 10.0,
+            weight: FontWeight::Regular,
+            color: Color::TRANSPARENT,
+            align: TextAlign::Start,
+        }
+    }
+
+    #[test]
+    fn recording_canvas_measure_short_text_is_one_line() {
+        let mut canvas = RecordingCanvas::new();
+
+        let size = canvas.measure_text("abcd", &style(), 100.0);
+
+        assert_eq!(size, Size::new(20.0, 12.5));
+    }
+
+    #[test]
+    fn recording_canvas_measure_long_text_wraps() {
+        let mut canvas = RecordingCanvas::new();
+
+        let size = canvas.measure_text("abcdefghij", &style(), 20.0);
+
+        assert_eq!(size, Size::new(20.0, 37.5));
+    }
+
+    #[test]
+    fn recording_canvas_records_calls_in_order() {
+        let mut canvas = RecordingCanvas::new();
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+
+        canvas.fill_rect(rect, 2.0, Fill::Solid(Color::TRANSPARENT));
+        canvas.text("hi", rect, &style());
+
+        assert_eq!(canvas.calls().len(), 2);
+        assert_eq!(canvas.fill_colors(), vec![Color::TRANSPARENT]);
+        assert_eq!(canvas.texts(), vec!["hi"]);
+    }
+
+    #[test]
+    fn stroke_builders_set_caps_and_dash() {
+        let dash = Dash { on: 2.0, off: 3.0 };
+
+        let stroke = Stroke::solid(Color::TRANSPARENT, 1.0)
+            .rounded()
+            .dashed(dash);
+
+        assert!(stroke.round_caps);
+        assert_eq!(stroke.dash, Some(dash));
+    }
+}

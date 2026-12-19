@@ -1,0 +1,136 @@
+//! A glyph of the system icon font.
+
+use crate::canvas::{Canvas, TextMeasure};
+use crate::element::{Draw, Element, State};
+use crate::geometry::{Rect, Size};
+use crate::theme::{Color, Glyph, Theme};
+
+/// Which color an [`Icon`] has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IconTone {
+    /// Like normal text.
+    #[default]
+    Normal,
+    /// Like secondary text.
+    Muted,
+    /// The accent color.
+    Accent,
+}
+
+impl IconTone {
+    /// Returns the color of this tone in `theme`.
+    #[must_use]
+    pub fn color(self, theme: &Theme) -> Color {
+        match self {
+            Self::Normal => theme.colors.text,
+            Self::Muted => theme.colors.text_muted,
+            Self::Accent => theme.colors.accent,
+        }
+    }
+}
+
+/// An icon, e.g. [`Glyph::MOUSE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Icon {
+    glyph: Glyph,
+    tone: IconTone,
+    large: bool,
+}
+
+impl Icon {
+    /// Creates an icon of the size used next to text.
+    #[must_use]
+    pub const fn new(glyph: Glyph) -> Self {
+        Self {
+            glyph,
+            tone: IconTone::Normal,
+            large: false,
+        }
+    }
+
+    /// Returns the icon in the larger size used for stand-alone icons.
+    #[must_use]
+    pub const fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
+
+    /// Returns the icon in color `tone`.
+    #[must_use]
+    pub const fn tone(mut self, tone: IconTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    fn size(self, theme: &Theme) -> f32 {
+        if self.large {
+            theme.metrics.icon_size_large
+        } else {
+            theme.metrics.icon_size
+        }
+    }
+}
+
+impl Draw for Icon {
+    fn measure(&self, _available: Size, _text: &mut dyn TextMeasure, theme: &Theme) -> Size {
+        let size = self.size(theme);
+        Size::new(size, size)
+    }
+
+    fn paint(&self, rect: Rect, canvas: &mut dyn Canvas, theme: &Theme, _state: State) {
+        canvas.icon(self.glyph, rect, self.size(theme), self.tone.color(theme));
+    }
+}
+
+impl<Msg> From<Icon> for Element<Msg> {
+    fn from(icon: Icon) -> Self {
+        Self::leaf(icon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::DrawCall;
+    use crate::geometry::Point;
+    use crate::widget::test_support::{measure, message_at, render};
+
+    #[test]
+    fn icon_paints_glyph_in_tone_color() {
+        let theme = Theme::dark();
+
+        let (_, canvas) = render::<u8>(
+            Icon::new(Glyph::MOUSE).tone(IconTone::Accent),
+            Size::new(16.0, 16.0),
+            None,
+        );
+
+        assert_eq!(
+            canvas.calls(),
+            [DrawCall::Icon {
+                glyph: Glyph::MOUSE,
+                rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                size: theme.metrics.icon_size,
+                color: theme.colors.accent,
+            }]
+        );
+    }
+
+    #[test]
+    fn icon_large_measures_large_size() {
+        let theme = Theme::dark();
+        let icon: Element<u8> = Icon::new(Glyph::BATTERY).large().into();
+
+        let size = measure(&icon);
+
+        let expected = theme.metrics.icon_size_large;
+        assert_eq!(size, Size::new(expected, expected));
+    }
+
+    #[test]
+    fn icon_is_not_clickable() {
+        let (element, _) = render::<u8>(Icon::new(Glyph::INFO), Size::new(16.0, 16.0), None);
+
+        assert_eq!(message_at(&element, Point::new(8.0, 8.0)), None);
+    }
+}

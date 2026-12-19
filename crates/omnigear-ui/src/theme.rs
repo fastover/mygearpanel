@@ -1,0 +1,498 @@
+//! Design tokens: every color, size, radius, font and icon the UI uses.
+//!
+//! Widgets never contain literal colors or sizes; they ask the [`Theme`].
+//! A new look is a change here, not in a widget. Text looks are named by
+//! purpose ([`TextRole`]) and turned into a concrete [`TextStyle`] by
+//! [`Theme::text_style`].
+
+use crate::canvas::{FontWeight, TextAlign, TextStyle};
+
+/// A color with straight (not premultiplied) alpha, 8 bits per channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Color {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Opacity: 0 is transparent, 255 is opaque.
+    pub a: u8,
+}
+
+impl Color {
+    /// Fully transparent black.
+    pub const TRANSPARENT: Self = Self::rgba(0, 0, 0, 0);
+
+    /// Creates an opaque color from a `0xRRGGBB` value.
+    #[must_use]
+    pub const fn from_hex(rgb: u32) -> Self {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Self::rgba(r, g, b, 255)
+    }
+
+    /// Creates a color from its four channels.
+    #[must_use]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Returns the same color with opacity `a`.
+    #[must_use]
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+}
+
+/// A character of the system icon font, e.g. [`Glyph::MOUSE`].
+///
+/// The code points exist in both "Segoe Fluent Icons" (Windows 11) and
+/// "Segoe MDL2 Assets" (Windows 10), see [`Fonts::icon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Glyph(char);
+
+impl Glyph {
+    /// A computer mouse.
+    pub const MOUSE: Self = Self('\u{E962}');
+    /// A keyboard.
+    pub const KEYBOARD: Self = Self('\u{E765}');
+    /// A headset with microphone.
+    pub const HEADSET: Self = Self('\u{E95B}');
+    /// A full battery.
+    pub const BATTERY: Self = Self('\u{E83F}');
+    /// A light bulb, for lighting.
+    pub const LIGHTING: Self = Self('\u{EA80}');
+    /// A gauge, for speed and polling rate.
+    pub const SPEED: Self = Self('\u{EC4A}');
+    /// A crosshair-like target, for sensitivity (DPI).
+    pub const TARGET: Self = Self('\u{E81D}');
+    /// A speaker, for volume.
+    pub const VOLUME: Self = Self('\u{E767}');
+    /// Two arrows in a circle, for refreshing.
+    pub const REFRESH: Self = Self('\u{E72C}');
+    /// A download arrow, for updates.
+    pub const DOWNLOAD: Self = Self('\u{E896}');
+    /// A gear, for settings.
+    pub const SETTINGS: Self = Self('\u{E713}');
+    /// An "i" in a circle, for information.
+    pub const INFO: Self = Self('\u{E946}');
+    /// A check mark.
+    pub const CHECK: Self = Self('\u{E73E}');
+    /// A USB plug, for wired connections.
+    pub const USB: Self = Self('\u{E88E}');
+    /// A device pair, for "no devices".
+    pub const DEVICES: Self = Self('\u{E772}');
+    /// An arrow pointing right, for "more".
+    pub const CHEVRON_RIGHT: Self = Self('\u{E76C}');
+
+    /// Returns the character to draw with the icon font.
+    #[must_use]
+    pub const fn as_char(self) -> char {
+        self.0
+    }
+}
+
+/// A step of the spacing scale, resolved by [`Spacing::get`].
+///
+/// Layout code names gaps by step, so they follow the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Space {
+    /// No gap.
+    #[default]
+    None,
+    /// [`Spacing::xs`].
+    Xs,
+    /// [`Spacing::s`].
+    S,
+    /// [`Spacing::m`].
+    M,
+    /// [`Spacing::l`].
+    L,
+    /// [`Spacing::xl`].
+    Xl,
+    /// [`Spacing::xxl`].
+    Xxl,
+}
+
+/// What a piece of text is for; the theme decides how it looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextRole {
+    /// Normal text.
+    #[default]
+    Body,
+    /// Normal text with less contrast, for explanations and notes.
+    Muted,
+    /// Small muted text, e.g. above a value.
+    Caption,
+    /// The title of a card.
+    CardTitle,
+    /// The title of a page or of the app.
+    PageTitle,
+    /// A large bold number, e.g. "1600".
+    Display,
+    /// Text of a button or other control.
+    Control,
+    /// Text of a control in its selected state.
+    ControlSelected,
+    /// Clickable text.
+    Link,
+}
+
+/// All colors of the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Colors {
+    /// Window background.
+    pub background: Color,
+    /// Cards and other raised surfaces.
+    pub surface: Color,
+    /// A card or row under the mouse.
+    pub surface_hover: Color,
+    /// Controls on a surface: secondary buttons, segmented controls.
+    pub control: Color,
+    /// A control under the mouse.
+    pub control_hover: Color,
+    /// A control being pressed.
+    pub control_pressed: Color,
+    /// Thin borders around cards and controls.
+    pub border: Color,
+    /// Normal text and icons.
+    pub text: Color,
+    /// Secondary text and icons.
+    pub text_muted: Color,
+    /// Text and icons drawn on the accent color.
+    pub text_on_accent: Color,
+    /// The brand color: active state, selection and progress.
+    ///
+    /// It carries no meaning such as "good" or "charging"; states with a
+    /// meaning use [`Colors::success`], [`Colors::warning`] and
+    /// [`Colors::danger`].
+    pub accent: Color,
+    /// Accent under the mouse.
+    pub accent_hover: Color,
+    /// Accent being pressed; also the start of accent gradients.
+    pub accent_pressed: Color,
+    /// A faint accent tint behind selected or connected items.
+    pub accent_subtle: Color,
+    /// A good state: charging, fully charged, a setting applied.
+    pub success: Color,
+    /// A state that needs attention soon, e.g. a low battery.
+    pub warning: Color,
+    /// A failure or a critical state, e.g. an empty battery.
+    pub danger: Color,
+    /// Clickable text.
+    pub link: Color,
+    /// Clickable text under the mouse.
+    pub link_hover: Color,
+    /// Unfilled part of progress bars and gauges.
+    pub track: Color,
+    /// The keyboard focus ring.
+    pub focus: Color,
+}
+
+/// The spacing scale: gaps and paddings come only from here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spacing {
+    /// 4 DIPs.
+    pub xs: f32,
+    /// 8 DIPs.
+    pub s: f32,
+    /// 12 DIPs.
+    pub m: f32,
+    /// 16 DIPs.
+    pub l: f32,
+    /// 24 DIPs.
+    pub xl: f32,
+    /// 32 DIPs.
+    pub xxl: f32,
+}
+
+impl Spacing {
+    /// Returns the size of `step` in DIPs.
+    #[must_use]
+    pub const fn get(&self, step: Space) -> f32 {
+        match step {
+            Space::None => 0.0,
+            Space::Xs => self.xs,
+            Space::S => self.s,
+            Space::M => self.m,
+            Space::L => self.l,
+            Space::Xl => self.xl,
+            Space::Xxl => self.xxl,
+        }
+    }
+}
+
+/// Corner radii.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Radii {
+    /// Small elements: segments, tabs.
+    pub small: f32,
+    /// Cards and buttons.
+    pub medium: f32,
+    /// Fully round ends (pills, progress bars); larger than any element.
+    pub full: f32,
+}
+
+/// Font sizes in DIPs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontSizes {
+    /// Captions.
+    pub caption: f32,
+    /// Body text and controls.
+    pub body: f32,
+    /// Card titles.
+    pub card_title: f32,
+    /// Page titles.
+    pub page_title: f32,
+    /// Big numbers.
+    pub display: f32,
+}
+
+/// Stroke widths and fixed sizes of controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Metrics {
+    /// Borders of cards and controls.
+    pub border_width: f32,
+    /// The keyboard focus ring.
+    pub focus_width: f32,
+    /// Height of buttons, segments and tabs.
+    pub control_height: f32,
+    /// Horizontal padding inside buttons and segments.
+    pub control_padding: f32,
+    /// Thickness of the line under the selected tab.
+    pub underline_width: f32,
+    /// Thickness of progress bars.
+    pub progress_height: f32,
+    /// Thickness of ring gauges.
+    pub ring_width: f32,
+    /// Size of icons next to text.
+    pub icon_size: f32,
+    /// Size of icons that stand alone, e.g. in a stat tile.
+    pub icon_size_large: f32,
+    /// Outer diameter of ring gauges.
+    pub ring_diameter: f32,
+    /// Height of pills (device chips).
+    pub pill_height: f32,
+}
+
+/// Font family names, in order of preference.
+///
+/// The backend uses the first family that is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fonts {
+    /// Families for text.
+    pub text: &'static [&'static str],
+    /// Families for [`Glyph`]s.
+    pub icon: &'static [&'static str],
+}
+
+/// The complete set of design tokens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Theme {
+    /// Colors.
+    pub colors: Colors,
+    /// Gaps and paddings.
+    pub spacing: Spacing,
+    /// Corner radii.
+    pub radii: Radii,
+    /// Font sizes.
+    pub font_sizes: FontSizes,
+    /// Stroke widths and control sizes.
+    pub metrics: Metrics,
+    /// Font families.
+    pub fonts: Fonts,
+}
+
+impl Theme {
+    /// Returns the dark theme, the default look of OmniGear.
+    #[must_use]
+    pub const fn dark() -> Self {
+        Self {
+            colors: Colors {
+                background: Color::from_hex(0x1f_1f_1f),
+                surface: Color::from_hex(0x2a_2a_2a),
+                surface_hover: Color::from_hex(0x31_31_31),
+                control: Color::from_hex(0x36_36_36),
+                control_hover: Color::from_hex(0x40_40_40),
+                control_pressed: Color::from_hex(0x30_30_30),
+                border: Color::rgba(255, 255, 255, 0x17),
+                text: Color::from_hex(0xf2_f2_f2),
+                text_muted: Color::from_hex(0xa0_a0_a0),
+                // Dark teal text: about 7.6:1 on the accent, well above the
+                // 4.5:1 that WCAG asks for (white text would reach only 2:1).
+                text_on_accent: Color::from_hex(0x06_24_24),
+                // Teal, OmniGear's own brand color. Hover is lighter and
+                // pressed darker, both with the same hue.
+                accent: Color::from_hex(0x2b_c4_c4),
+                accent_hover: Color::from_hex(0x4f_d3_d3),
+                accent_pressed: Color::from_hex(0x22_a7_a7),
+                accent_subtle: Color::rgba(0x2b, 0xc4, 0xc4, 0x2a),
+                success: Color::from_hex(0x6c_c2_4a),
+                warning: Color::from_hex(0xe8_b3_39),
+                danger: Color::from_hex(0xef_64_61),
+                link: Color::from_hex(0x5e_b1_ff),
+                link_hover: Color::from_hex(0x8c_c8_ff),
+                track: Color::from_hex(0x3c_3c_3c),
+                focus: Color::from_hex(0xff_ff_ff),
+            },
+            spacing: Spacing {
+                xs: 4.0,
+                s: 8.0,
+                m: 12.0,
+                l: 16.0,
+                xl: 24.0,
+                xxl: 32.0,
+            },
+            radii: Radii {
+                small: 4.0,
+                medium: 8.0,
+                full: 1000.0,
+            },
+            font_sizes: FontSizes {
+                caption: 12.0,
+                body: 14.0,
+                card_title: 16.0,
+                page_title: 26.0,
+                display: 32.0,
+            },
+            metrics: Metrics {
+                border_width: 1.0,
+                focus_width: 2.0,
+                control_height: 32.0,
+                control_padding: 14.0,
+                underline_width: 3.0,
+                progress_height: 6.0,
+                ring_width: 6.0,
+                icon_size: 16.0,
+                icon_size_large: 20.0,
+                ring_diameter: 64.0,
+                pill_height: 36.0,
+            },
+            fonts: Fonts {
+                text: &["Segoe UI Variable Text", "Segoe UI"],
+                icon: &["Segoe Fluent Icons", "Segoe MDL2 Assets"],
+            },
+        }
+    }
+
+    /// Returns how text of `role` looks: size, weight and color.
+    ///
+    /// The style is left aligned and wraps; widgets change the alignment
+    /// where they need to.
+    #[must_use]
+    pub fn text_style(&self, role: TextRole) -> TextStyle {
+        let sizes = &self.font_sizes;
+        let colors = &self.colors;
+        let (size, weight, color) = match role {
+            TextRole::Body | TextRole::Control => (sizes.body, FontWeight::Regular, colors.text),
+            TextRole::Muted => (sizes.body, FontWeight::Regular, colors.text_muted),
+            TextRole::Caption => (sizes.caption, FontWeight::Regular, colors.text_muted),
+            TextRole::CardTitle => (sizes.card_title, FontWeight::Semibold, colors.text),
+            TextRole::PageTitle => (sizes.page_title, FontWeight::Semibold, colors.text),
+            TextRole::Display => (sizes.display, FontWeight::Bold, colors.text),
+            TextRole::ControlSelected => (sizes.body, FontWeight::Semibold, colors.text),
+            TextRole::Link => (sizes.body, FontWeight::Regular, colors.link),
+        };
+        TextStyle {
+            size,
+            weight,
+            color,
+            align: TextAlign::Start,
+        }
+    }
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_from_hex_splits_channels() {
+        let color = Color::from_hex(0x12_34_56);
+
+        assert_eq!(color, Color::rgba(0x12, 0x34, 0x56, 255));
+    }
+
+    #[test]
+    fn color_with_alpha_keeps_rgb() {
+        let color = Color::from_hex(0x6c_c2_4a).with_alpha(10);
+
+        assert_eq!(color, Color::rgba(0x6c, 0xc2, 0x4a, 10));
+    }
+
+    #[test]
+    fn theme_default_is_dark() {
+        assert_eq!(Theme::default(), Theme::dark());
+    }
+
+    #[test]
+    fn theme_display_text_is_largest_and_bold() {
+        let theme = Theme::dark();
+
+        let display = theme.text_style(TextRole::Display);
+        let body = theme.text_style(TextRole::Body);
+
+        assert!(display.size > body.size);
+        assert_eq!(display.weight, FontWeight::Bold);
+    }
+
+    #[test]
+    fn theme_muted_text_uses_muted_color() {
+        let theme = Theme::dark();
+
+        let style = theme.text_style(TextRole::Muted);
+
+        assert_eq!(style.color, theme.colors.text_muted);
+    }
+
+    #[test]
+    fn theme_text_on_accent_has_enough_contrast() {
+        let colors = Theme::dark().colors;
+
+        for background in [colors.accent, colors.accent_hover, colors.accent_pressed] {
+            let ratio = contrast_ratio(colors.text_on_accent, background);
+
+            assert!(ratio >= 4.5, "contrast {ratio:.2} on {background:?}");
+        }
+    }
+
+    #[test]
+    fn theme_success_is_not_the_accent() {
+        let colors = Theme::dark().colors;
+
+        assert_ne!(colors.success, colors.accent);
+    }
+
+    #[test]
+    fn theme_lists_fallback_fonts() {
+        let fonts = Theme::dark().fonts;
+
+        assert_eq!(fonts.text.last(), Some(&"Segoe UI"));
+        assert_eq!(fonts.icon.last(), Some(&"Segoe MDL2 Assets"));
+    }
+
+    /// Returns the WCAG 2 contrast ratio of two opaque colors (1 to 21).
+    fn contrast_ratio(first: Color, second: Color) -> f64 {
+        let (first, second) = (luminance(first), luminance(second));
+        (first.max(second) + 0.05) / (first.min(second) + 0.05)
+    }
+
+    /// Returns the WCAG 2 relative luminance of an opaque color.
+    fn luminance(color: Color) -> f64 {
+        let channel = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+    }
+}

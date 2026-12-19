@@ -1,0 +1,62 @@
+//! The error type shared by all OmniGear crates.
+
+use crate::SettingKind;
+
+/// Everything that can go wrong while talking to a device.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Sending or receiving bytes failed (device unplugged, timeout, OS error...).
+    #[error("transport error: {message}")]
+    Transport {
+        /// Human readable details.
+        message: String,
+    },
+
+    /// The device answered, but not in the way the protocol says it should.
+    #[error("protocol error: {message}")]
+    Protocol {
+        /// Human readable details.
+        message: String,
+    },
+
+    /// The device does not support this kind of setting.
+    #[error("setting not supported by this device: {0}")]
+    UnsupportedSetting(SettingKind),
+
+    /// A value was rejected before it was ever sent to a device.
+    #[error("invalid value for {setting}: {reason}")]
+    InvalidValue {
+        /// Which setting the value was meant for.
+        setting: SettingKind,
+        /// Why the value was rejected.
+        reason: String,
+    },
+}
+
+/// Shorthand for `std::result::Result<T, omnigear_core::Error>`.
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_value_message_names_setting_and_reason() {
+        let err = Error::InvalidValue {
+            setting: SettingKind::Dpi,
+            reason: "too low".to_owned(),
+        };
+
+        assert_eq!(err.to_string(), "invalid value for DPI: too low");
+    }
+
+    #[test]
+    fn unsupported_setting_message_names_setting() {
+        let err = Error::UnsupportedSetting(SettingKind::PollingRate);
+
+        assert_eq!(
+            err.to_string(),
+            "setting not supported by this device: polling rate"
+        );
+    }
+}

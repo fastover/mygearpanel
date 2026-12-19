@@ -1,0 +1,95 @@
+# cargo-deny: checks every dependency for licenses, security advisories,
+# duplicate versions and where it comes from. CI runs it ("cargo-deny" job in
+# .github/workflows/ci.yml); locally:
+#
+#   cargo install --locked cargo-deny
+#   cargo deny check
+#
+# Reference: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# The platforms we build for. Dependencies of other platforms (macOS, wasm,
+# ...) are not checked; they never end up in our executables.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+# Vulnerabilities and unsound code from the RustSec database always fail.
+# Unmaintained crates fail only when we depend on them directly (we chose
+# them, so we can replace them); cargo-deny has no "warn" level for these.
+unmaintained = "workspace"
+yanked = "warn"
+# Every ignore names the advisory, why it does not affect us and an expiry
+# date, after which it fails again and must be looked at anew. An ignore
+# that no longer matches anything is reported as a warning: remove it then.
+ignore = [
+    # zip 8.x, used only by velopack to unpack update packages. The fixes are
+    # in zip 9, but velopack 1.2.161 (the newest stable release) requires
+    # zip 8.6. All of them need a crafted archive; velopack only unpacks
+    # packages that we published to our own GitHub Releases and downloaded
+    # over HTTPS. Update velopack (and VPK_VERSION) as soon as a release
+    # with zip 9 is out.
+    { id = "RUSTSEC-2026-0367", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0368", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0369", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0429", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0545", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0546", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0547", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+    { id = "RUSTSEC-2026-0548", reason = "zip 8 via velopack; only our own release packages are unpacked", expiry = "2027-03-31" },
+]
+
+[licenses]
+# OmniGear is GPL-3.0-or-later, so every dependency must have a license
+# that is compatible with it. Never add GPL-2.0-only (incompatible) or AGPL
+# (stronger obligations) without discussing it first.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# Licenses above that no dependency uses yet are fine: the list is the
+# policy, not an inventory.
+unused-allowed-license = "allow"
+confidence-threshold = 0.93
+
+# Our own crates are not published (`publish = false`), so their license is
+# the workspace one and needs no check.
+[licenses.private]
+ignore = true
+
+# Exceptions: one crate, one license, with the reason. Not added to `allow`
+# so that no other crate can bring the license in unnoticed.
+[[licenses.exceptions]]
+# The Mozilla root certificate list (data, not code), used by velopack's
+# HTTPS client for update downloads. A permissive license that only asks
+# to keep the license text; compatible with GPL-3.0-or-later.
+crate = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]
+
+[bans]
+# Two versions of one crate cost build time and binary size. Warn, so that
+# it gets noticed; it is not always avoidable.
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between our own crates have no version; that is fine.
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io: no other registries, no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,51 @@
+//! Windows backend of the OmniGear app.
+//!
+//! This is the only crate with `unsafe` code: it wraps the Windows API
+//! behind a small safe API. Everything that can be written without the OS
+//! (layout, widgets, input handling) lives in `omnigear-ui`; this crate
+//! only
+//!
+//! - creates the window (per-monitor DPI aware, dark title bar, Mica on
+//!   Windows 11, the icon from the executable's resources) and runs the message loop (`run_app`),
+//! - implements `omnigear_ui::Canvas` with Direct2D and DirectWrite,
+//! - turns mouse and keyboard messages into `omnigear_ui::InputEvent`s,
+//! - renders a UI tree to a PNG file through WIC (`render_to_png`), so
+//!   the look can be checked without opening a window,
+//! - tells the language Windows is shown in (`user_language`).
+//!
+//! Every `unsafe` block does one thing and says why it is sound in a
+//! `// SAFETY:` comment (clippy checks both).
+//!
+//! On other systems the crate is empty, so the workspace still builds and
+//! its other crates are tested there.
+
+// The Windows API is only reachable through `unsafe` calls. The workspace
+// denies `unsafe_code`; this crate, and no other, opts out.
+#![cfg_attr(
+    windows,
+    expect(unsafe_code, reason = "this crate wraps the Windows API")
+)]
+
+#[cfg(windows)]
+mod canvas;
+#[cfg(windows)]
+mod error;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod locale;
+#[cfg(windows)]
+mod screenshot;
+#[cfg(windows)]
+mod text;
+#[cfg(windows)]
+mod window;
+
+#[cfg(windows)]
+pub use error::Error;
+#[cfg(windows)]
+pub use locale::user_language;
+#[cfg(windows)]
+pub use screenshot::render_to_png;
+#[cfg(windows)]
+pub use window::{WindowConfig, run_app};

@@ -1,0 +1,181 @@
+# Checks every push and pull request.
+#
+# `checks` runs the same steps as scripts/check.sh on Linux; there the
+# Windows backend (omnigear-win) compiles to an empty crate. `windows` lints
+# and tests everything, including omnigear-win, on the platform we ship for,
+# builds the release executables, checks the size budget and renders
+# screenshots. The other jobs are guardrails (CONTRIBUTING.md, "Guardrails").
+#
+# The toolchain comes from rust-toolchain.toml: rustup is preinstalled on
+# GitHub's runners and `rustup toolchain install` without arguments installs
+# the toolchain that file names.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must be a cargo-deny version that reads deny.toml as it is.
+  # Keep in sync with CARGO_DENY_VERSION in security-audit.yml.
+  CARGO_DENY_VERSION: 0.22.3
+
+jobs:
+  checks:
+    name: fmt, clippy, test, doc (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --locked
+
+      - name: doc
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  windows:
+    name: clippy, test, build, size, screenshots (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: test
+        run: cargo test --workspace --locked
+
+      - name: build release executables
+        run: cargo build --release --locked -p omnigear-app -p omnigear-cli
+
+      # Fails when omnigear-app.exe is larger than the budget in
+      # scripts/size-check.ps1.
+      - name: size budget
+        shell: pwsh
+        run: ./scripts/size-check.ps1
+
+      # Main page and gallery in every language, for reviewing the look of
+      # a change without building it.
+      - name: screenshots
+        shell: pwsh
+        run: ./scripts/screenshots.ps1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: screenshots
+          path: target/screenshots/*.png
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: omnigear-windows
+          path: |
+            target/release/omnigear-app.exe
+            target/release/omnigear.exe
+          if-no-files-found: error
+
+  # The workspace must build with the oldest Rust it promises to support:
+  # `rust-version` in Cargo.toml. RUSTUP_TOOLCHAIN overrides
+  # rust-toolchain.toml (which says "stable") for the rest of the job.
+  msrv:
+    name: MSRV (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the MSRV toolchain
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $msrv = ($metadata.packages | Where-Object name -eq 'omnigear-app').rust_version
+          if (-not $msrv) {
+            Write-Error 'rust-version is not set in Cargo.toml'
+            exit 1
+          }
+          rustup toolchain install $msrv --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUSTUP_TOOLCHAIN=$msrv" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: check
+        run: cargo check --workspace --all-targets --locked
+
+  # Licenses, RustSec advisories, duplicate versions and sources of every
+  # dependency, as configured in deny.toml.
+  cargo-deny:
+    name: cargo-deny (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      # Caches the installed cargo-deny binary (~/.cargo/bin) between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+
+      - name: cargo deny check
+        run: cargo deny check
+
+  # Every commit of a pull request must follow Conventional Commits, checked
+  # by the same script as the local commit-msg hook.
+  commit-messages:
+    name: commit messages
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # The whole history, so that the base commit is there too.
+          fetch-depth: 0
+
+      - name: check every commit of the pull request
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: sh scripts/check-commit-msg.sh --range "$BASE..$HEAD"

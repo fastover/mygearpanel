@@ -1,0 +1,524 @@
+# Contributing to OmniGear
+
+This file is the coding standard. Code that does not follow it does not get
+merged. The goal: every file reads as if one person wrote it. When in doubt,
+imitate the reference file `crates/omnigear-core/src/setting.rs`.
+
+Adding support for a new device? Follow
+[docs/ADDING_A_DEVICE.md](docs/ADDING_A_DEVICE.md) step by step.
+
+## Workspace layout
+
+```text
+Cargo.toml              workspace: shared versions, dependencies and lints
+crates/
+  omnigear-core/        types and traits only; no OS calls, no vendor code
+  omnigear-ui/          platform independent UI: theme, layout, widgets, input
+    src/theme.rs        design tokens: colors, spacing, radii, fonts, icons
+    src/canvas.rs       the drawing API (`Canvas`) + `RecordingCanvas` for tests
+    src/element.rs      the element tree: layout, paint, hit testing
+    src/program.rs      the Elm-style loop: model, update, view, input
+    src/widget/*.rs     the reusable widgets, one file each
+  omnigear-i18n/        every user-visible text, in every language
+    src/strings.rs      `Strings`: one field per text
+    src/en.rs, pl.rs    `const EN`, `const PL`: the texts of one language
+  omnigear-win/         Windows backend: window, Direct2D, DirectWrite, PNG
+                        screenshots, the Windows language; the only crate
+                        with `unsafe`
+  omnigear-app/         the desktop app `omnigear-app` (Velopack updates)
+    build.rs, omnigear-app.rc  embed the app icon into the exe
+    src/app.rs          model, messages, update and the main page
+    src/gallery.rs      the `--gallery` page: every widget with sample values
+    src/main.rs         starts Velopack and the window (or a screenshot)
+  omnigear-cli/         the `omnigear` binary
+  (later) omnigear-hid/ the only crate that talks to the OS (wraps hidapi)
+  (later) omnigear-<vendor>/  one driver crate per vendor protocol
+assets/icon/            the app icon: SVG sources and the generated ICO and PNG
+docs/
+  ARCHITECTURE.md       layers and roadmap
+  ADDING_A_DEVICE.md    the recipe for supporting a new device
+  RELEASING.md          how to publish a release
+  protocols/<vendor>.md protocol notes, one file per vendor
+.github/workflows/
+  ci.yml                checks on every push (Linux) + Windows build
+                        + guardrails (see "Guardrails")
+  release.yml           tag v* -> Velopack installer on GitHub Releases
+  workflow-lint.yml     zizmor + actionlint when .github/ changes
+.github/dependabot.yml  weekly dependency update pull requests
+.githooks/              git hooks: commit-msg, pre-commit
+scripts/check.{sh,ps1}  the checks CI and you run
+scripts/check-commit-msg.sh  the commit message rule (hook + CI)
+scripts/setup-hooks.ps1 enables .githooks/ (once after cloning)
+scripts/size-check.ps1  the size budget of omnigear-app.exe
+scripts/screenshots.ps1 renders every page in every language to PNG
+scripts/changelog.ps1   adds a release's section to CHANGELOG.md
+scripts/icon.ps1        renders the app icon (ICO, PNG) from its SVGs
+cliff.toml              how git-cliff turns commits into CHANGELOG.md
+deny.toml               cargo-deny: licenses, advisories, sources
+```
+
+What goes where:
+
+- A type or trait used by more than one crate → `omnigear-core`.
+- Anything vendor specific (report IDs, byte layouts, quirks) → that vendor's
+  driver crate, never `omnigear-core`.
+- Anything that opens or talks to devices (USB/HID) → `omnigear-hid` only.
+- Frontends (`omnigear-app`, `omnigear-cli`) contain no protocol logic. They
+  take user input, call drivers and show results. Something both of them need
+  moves to `omnigear-core` (rule of two, see "Reuse").
+- Every text the user reads → a field of `omnigear_i18n::Strings` (see
+  "Translations").
+- Everything visual → `omnigear-ui` (see "UI: reuse elements"). Calls to the
+  Windows API (windows, drawing, text, input) → `omnigear-win` only.
+  `omnigear-app` holds the app's model, `update` and `view` functions, all
+  plain safe Rust with unit tests. Blocking work (network, devices) runs on a
+  worker thread and reports back with a message through `omnigear_ui::Proxy`.
+
+Every crate's `Cargo.toml` inherits shared fields (`version.workspace = true`,
+`license.workspace = true`, ...) and has `[lints] workspace = true`.
+
+## Driver crate structure
+
+Every driver crate has the same files, so knowing one driver means knowing
+all of them:
+
+```text
+crates/omnigear-<vendor>/
+  src/
+    lib.rs          crate docs and `pub use` re-exports, nothing else
+    protocol.rs     pure functions that build and parse reports
+                    (or protocol.rs + protocol/ when it grows)
+    models.rs       const table of supported models
+    driver.rs       the `Device` impl, generic over `T: Transport`
+  tests/
+    driver.rs       driver tests with `MockTransport`
+    fixtures/       captured reports too long to inline
+```
+
+- **`protocol.rs`**: `encode_<command>` builds report bytes,
+  `decode_<answer>` parses them. No I/O, no state, no `Transport`. Every
+  function is unit tested with captured bytes, in the same file.
+- **`models.rs`**: data, not code. One row per model: vendor ID, product ID,
+  name, `DeviceKind`, supported settings, limits (e.g. maximum DPI). Adding a
+  model that speaks a protocol we already support means adding one row.
+
+  ```rust
+  // Illustration only; real rows come from docs/protocols/<vendor>.md.
+  pub const MODELS: &[Model] = &[
+      Model {
+          vendor_id: 0x1234,
+          product_id: 0x5678,
+          name: "Example Mouse",
+          kind: DeviceKind::Mouse,
+          settings: &[SettingKind::Dpi, SettingKind::PollingRate],
+          max_dpi: 32_000,
+      },
+  ];
+  ```
+
+- **`driver.rs`**: `struct <Vendor>Device<T: Transport>`. It looks up its
+  model row, calls `encode_*`, writes through the transport, reads and calls
+  `decode_*`. It contains no byte layouts and no per-model `match`.
+
+## Reuse
+
+- **No copy-paste between drivers.** When a second driver needs a helper that
+  already exists in another driver, move it to `omnigear-core` (or a shared
+  crate) in the same change ("rule of two").
+- **Data tables over `match`.** Differences between models belong in
+  `models.rs`, not in branches spread over the driver.
+- **Generic inside, dynamic at the edge.** Drivers are generic over
+  `T: Transport`; frontends hold `Box<dyn Device>`.
+- **One concept, one type.** DPI is always `Dpi`, never a bare `u32` in one
+  place and a `u16` in another. Convert to wire format only in `encode_*`.
+
+## UI: reuse elements
+
+Every visual element is built once and reused everywhere. Nothing is drawn
+ad hoc in the app.
+
+- **Every visual element is a widget in `omnigear-ui`** (`src/widget/`, one
+  file per widget). A widget is a small builder that turns into an
+  `Element`: either a leaf that paints itself through the `Canvas` trait, or
+  a stack composed of other widgets (`StatTile` is a `Card` with `Icon`s and
+  `Label`s). Widgets only draw through `Canvas`; they never call the OS.
+- **The app only composes.** `omnigear-app` builds its pages from widgets,
+  rows, columns and spacers (`Element::row`, `Element::column`,
+  `Element::spacer`). It contains no colors, no font sizes, no drawing
+  code and no texts (those come from `Strings`, see "Translations"). A
+  page frame or a section used twice becomes a function (rule of two), and
+  a function the second page needs too becomes a widget.
+- **New looks are theme tokens.** Colors, spacing (`Space::S`, `Space::L`,
+  ...), radii, font sizes, stroke widths and icon glyphs live in
+  `omnigear-ui/src/theme.rs`. Widgets take every look from the `Theme`;
+  text looks are chosen by purpose (`TextRole::Caption`, `TextRole::Display`,
+  ...). A literal color or size in a widget or in the app is a bug. The
+  accent (teal) is the brand color and means nothing; a color with a meaning
+  uses its own token (`success`, `warning`, `danger`).
+- **A new element is a new widget file** with tests (at least one paint test
+  with `RecordingCanvas` and one hit test, see the existing widgets) **and an
+  entry in the `--gallery` page** (`omnigear-app/src/gallery.rs`), the living
+  catalogue of all widgets. Check the look with
+  `cargo run -p omnigear-app -- --screenshot target\screenshots\gallery.png --gallery`.
+- **Rule of two applies to widgets**: when a second widget needs the same
+  drawing (e.g. the bordered background `Surface`), it moves into its own
+  widget that both use.
+
+## Icon
+
+The app icon is drawn in two SVGs in `assets/icon/`, the only source:
+`omnigear.svg` (32 px and above) and `omnigear-small.svg` (a simpler
+variant for 16 to 24 px, so the tray and the title bar stay crisp). To
+change it, edit the SVGs, run `.\scripts\icon.ps1` (needs
+`cargo install --locked resvg`) and commit the SVGs together with the
+regenerated `omnigear.ico` and `omnigear-256.png`. Never edit the ICO or
+the PNG by hand. The ICO is embedded into `omnigear-app.exe`
+(`crates/omnigear-app/build.rs`) and given to the Velopack installer
+(`release.yml`); the PNG is shown in README.md.
+
+## Translations
+
+OmniGear speaks English and Polish from the start. English is the source
+of every text and the fallback for any other language.
+
+- **Every text the user reads is a field of `Strings`**
+  (`crates/omnigear-i18n/src/strings.rs`), never a string literal in the
+  app. Widgets take their texts from the app; the app takes them from
+  `model.strings()`. Names that are the same in every language (the app
+  name, device names, units of numbers) are not texts.
+- **A new text is one change in three files**: the field in `Strings` with a
+  doc comment for translators (where it appears, the English original), and
+  its value in `en.rs` and `pl.rs`. A language without the field does not
+  compile, so nothing ships half translated.
+- **Texts with values are functions** (`fn(u32) -> String`), so every
+  language puts the value where its grammar wants it. Words that follow a
+  number pick their form with `Language::plural` (Polish has three: 1
+  godzina, 2 godziny, 5 godzin); decimal numbers use the language's
+  separator (0.5 / 0,5).
+- **Translate the meaning, not the words.** Polish texts read like a Polish
+  app (correct diacritics, natural word order); they are often longer, so
+  check both languages with `--lang en` and `--lang pl` screenshots.
+- **The language** comes from `--lang <tag>`, otherwise from the Windows
+  display language (`omnigear_win::user_language`), otherwise English. The
+  user can switch it live in the "About" card.
+
+Adding a language (e.g. German):
+
+1. add a variant to `Language` and to `Language::ALL`, with its `tag`
+   (`de`), its own `name` ("Deutsch") and its plural rule in
+   `Language::plural` (with a test),
+2. add `src/de.rs` with `pub(crate) const DE: Strings` (copy `en.rs`,
+   translate every value) and return it from `Language::strings`,
+3. check every page with `--lang de` screenshots.
+
+## Code style (one voice)
+
+`setting.rs` is the reference file; new code imitates it.
+
+**Item order** in every module file:
+
+1. module doc `//!`
+2. `use` imports, then `mod` declarations and `pub use` re-exports
+3. `const`s and `static`s
+4. types, each followed directly by its inherent `impl`, then its trait
+   impls: our own traits first, then std traits (`Display`, `From`, ...)
+5. public free functions, then private helper functions
+   (in `main.rs`, `fn main` is the first function)
+6. `#[cfg(test)] mod tests` last (inside it, the same order)
+
+**Imports**: three groups separated by a blank line: `std`/`core`, external
+crates, crate-local (`crate::`, `super::`). rustfmt sorts within a group, but
+the grouping is manual (`group_imports` is a nightly-only option). No glob
+imports, except `use super::*;` in tests.
+
+```rust
+use std::time::Duration;
+
+use thiserror::Error;
+
+use crate::{Result, Setting};
+```
+
+**Naming verbs**, the same everywhere:
+
+| Purpose                       | Name                    | Example                    |
+| ----------------------------- | ----------------------- | -------------------------- |
+| Constructor (validating)      | `new`, returns `Result` if it can fail | `Dpi::new(800)` |
+| Conversions                   | `from_*`, `as_*` (cheap), `to_*` (costly), `into_*` (consumes) | `PollingRate::from_hz`, `as_hz` |
+| Build report bytes            | `encode_<command>`      | `encode_set_dpi`           |
+| Parse report bytes            | `decode_<answer>`       | `decode_ack`               |
+| Getter                        | field name, no `get_`   | `info()`, `written()`      |
+| Inner value of a single-field newtype | `get()` (like `NonZeroU32::get`) | `Dpi::get` |
+
+**Doc comments**: the first line is one sentence ending with a period.
+Functions start with a verb in the third person ("Returns the rate in
+hertz."); types, fields and constants with a noun phrase ("Mouse sensitivity
+in dots per inch."). Then a blank line and details. Sections in this order:
+`# Errors`, `# Panics`, `# Examples`.
+
+**Comments**: full sentences that explain *why*, not *what*. Byte layouts use
+one fixed format, on the line(s) right above the function that builds or
+parses the report: `[offset] meaning`, ranges half-open like Rust slices,
+two spaces between fields, multi-byte values say their byte order.
+
+```rust
+/// Builds the report that sets the DPI.
+// [0] report id 0x10  [1] command 0x01  [2..4] DPI / 50 (big endian)
+fn encode_set_dpi(dpi: Dpi) -> Result<[u8; 4]> {
+```
+
+**Error messages**: lower case, no trailing period, include the offending
+value (see "Errors").
+
+**Tests**: named `<subject>_<condition>_<expected>` as a snake_case sentence
+(the condition may be left out when there is none):
+`dpi_below_minimum_is_rejected`, `mock_read_without_queued_response_fails`.
+Arrange, act and assert are separated by blank lines:
+
+```rust
+#[test]
+fn polling_rate_with_unknown_hz_is_rejected() {
+    let result = PollingRate::from_hz(300);
+
+    assert!(matches!(result, Err(Error::InvalidValue { .. })));
+}
+```
+
+## Modern Rust
+
+We write Rust for the latest stable toolchain (`rust-toolchain.toml` follows
+`stable`), edition 2024.
+
+- **MSRV**: `rust-version` in the root `Cargo.toml` is the stable version that
+  was current when it was last bumped. Bump it deliberately, in its own
+  `chore:` commit, when we want newer features; never lower it. CI builds
+  with exactly that version (the `msrv` job).
+- `#[expect(lint, reason = "...")]`, never `#[allow]` (see "No warnings").
+- No `unsafe`, with exactly one exception. The workspace denies
+  `unsafe_code`, and every crate root has `#![forbid(unsafe_code)]`, which
+  nothing inside the crate can override. Only `omnigear-win`, the thin layer
+  over the Windows API, opts out with a crate-level
+  `#![expect(unsafe_code, reason = "...")]` (written as
+  `cfg_attr(windows, ...)`, because the crate is empty elsewhere). There,
+  every `unsafe` block does one unsafe operation and starts with a
+  `// SAFETY:` comment saying why it is sound; clippy enforces both
+  (`multiple_unsafe_ops_per_block`, `undocumented_unsafe_blocks`). A new
+  crate never gets this exception: it asks `omnigear-win` (or a future
+  `omnigear-hid`) for a safe API instead.
+- Inline format arguments: `format!("{value} Hz")`, not `format!("{} Hz", value)`.
+- `let`-`else` and let-chains (`if let Some(x) = a && x > 0`) where they read
+  better than nested `if`s.
+- `std::sync::LazyLock` / `OnceLock`, not `lazy_static` or `once_cell`.
+- Module files as `foo.rs` + `foo/bar.rs`, never `foo/mod.rs`.
+- No `anyhow` in library crates; they return `omnigear_core::Result`.
+- `impl Trait` arguments and iterators instead of manual index loops.
+- `#[must_use]` where ignoring a return value is a bug (clippy pedantic
+  points out most of them).
+
+## Errors
+
+- Library crates define errors with a `thiserror` enum and return
+  `crate::Result<T>` (an alias for `Result<T, Error>`). Use the error type of
+  `omnigear-core` unless a crate really needs its own.
+- No `unwrap()`, `expect()`, `panic!()`, `todo!()` or `dbg!()` outside tests.
+  Clippy enforces this. If something "cannot fail", return an error anyway or
+  explain in a comment why a different construct is safe.
+- Error messages are lower case, without a trailing period, and say what
+  went wrong with which value: `invalid value for DPI: 10 is outside 50..=50000`.
+- The CLI turns errors into a message on stderr and a non-zero exit code
+  (2 for wrong usage, 1 for everything else). `main` only does I/O; logic
+  lives in a function that returns `Result` and is unit tested.
+
+## Parse, don't validate
+
+Check values once, where they enter the program, and encode the result in a
+type. Example: `Dpi::new(800)` returns `Result<Dpi>`; once you hold a `Dpi`,
+it is in range, and no other code checks it again.
+
+- Use newtypes (`struct Dpi(u32)`) with a private field and a validating
+  constructor, or enums (`PollingRate`) when the set of values is small.
+- Driver-specific limits (e.g. a mouse that only goes to 32 000 DPI) are
+  checked by the driver and reported as `Error::InvalidValue`.
+
+## Hardware I/O only through `Transport`
+
+Drivers never open devices, call hidapi or touch the OS. They receive
+something that implements `omnigear_core::Transport` (`write` a report,
+`read` a report) and do everything through it. Why:
+
+- drivers can be unit tested with `MockTransport`, without hardware,
+- tests can assert the exact bytes a driver sends.
+
+How to test a driver:
+
+1. Capture the real exchange with the device (e.g. Wireshark + USBPcap while
+   the vendor app changes a setting).
+2. Store the captured reports as fixtures: byte arrays in the test file, or
+   files in `crates/<crate>/tests/fixtures/` for long captures. Note where
+   and how they were captured.
+3. Queue the device's answers with `MockTransport::push_response`, apply the
+   setting, compare `MockTransport::written()` with the expected reports.
+
+See `crates/omnigear-core/tests/example_driver.rs` for the pattern. Driver
+crates get `MockTransport` through the `testing` feature:
+
+```toml
+[dev-dependencies]
+omnigear-core = { path = "../omnigear-core", features = ["testing"] }
+```
+
+## Protocol notes
+
+Every protocol fact used by a driver is written down in
+`docs/protocols/<vendor>.md` with its source (capture, documentation, another
+project). See [docs/protocols/README.md](docs/protocols/README.md) for the
+template.
+
+## Licensing and other projects
+
+OmniGear is licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)).
+
+**We write all code ourselves.** Projects like HeadsetControl, Solaar,
+OpenRGB, libratbag, rivalcfg, ckb-next and BatteryHub are valuable sources of
+knowledge about how devices work, and most of them would even be
+license-compatible. We still never take code from them, because we want one
+consistent design and full understanding of every line.
+
+Allowed:
+
+- reading their code and docs to understand a protocol,
+- citing them as a source in `docs/protocols/<vendor>.md`.
+
+Not allowed:
+
+- copying their code, or translating it line by line into Rust,
+- pasting their data structures or large tables wholesale.
+
+Plain facts are fine to use: a device's VID/PID, a command number, the
+meaning of a byte. Write each one down in the protocol notes with its
+source, in our own words and in our own format, and confirm it with our own
+capture where possible.
+
+Read, understand, close the other project, then design the implementation
+that fits our architecture.
+
+## Documentation
+
+- Every `pub` item has a `///` doc comment (the `missing_docs` lint warns).
+  Form and section order: see "Code style".
+- Functions returning `Result` have an `# Errors` section; add `# Panics` if
+  something can panic (it should not).
+- Add an example (it becomes a doc-test) where usage is not obvious.
+
+## Tests
+
+- Unit tests live next to the code, in `#[cfg(test)] mod tests` at the end of
+  the same file.
+- Integration tests (public API only, or running the binary) live in
+  `crates/<crate>/tests/`.
+- Every bug fix comes with a test that fails without the fix.
+- Tests may use `unwrap()`/`expect()`; prefer `assert_eq!` over `assert!` so
+  failures show both values.
+- Naming and layout: see "Code style".
+
+## Naming
+
+Standard Rust naming (`snake_case` functions and modules, `CamelCase` types,
+`SCREAMING_SNAKE_CASE` constants). Additionally:
+
+- Crates: `omnigear-<name>`.
+- Units in names when a plain number is used: `timeout_ms`, `as_hz()`.
+- Prefer full words: `polling_rate`, not `pr`.
+- Verbs for constructors, conversions and protocol functions: see "Code
+  style".
+
+## No warnings
+
+`cargo clippy --workspace --all-targets -- -D warnings` must be clean, with the
+pedantic group on. If a lint is wrong for a specific spot, add
+`#[expect(clippy::lint_name, reason = "...")]` on the smallest possible item.
+`#[allow]` is itself a warning (`clippy::allow_attributes`): unlike `allow`,
+`expect` warns when the lint stops firing, so stale exceptions get removed.
+Never disable lints for a whole crate without discussion.
+
+## Dependencies
+
+New dependencies are added only in the root `[workspace.dependencies]` and
+used with `dep.workspace = true`. The commit or PR that adds one explains why
+it is needed and why the standard library is not enough. Keep the list short.
+Its license must be allowed by `deny.toml` (`cargo deny check`, see
+"Guardrails").
+Check the crate's current documentation for the exact version in
+`Cargo.toml` before using its API; do not rely on memory.
+
+## Commits
+
+- [Conventional Commits](https://www.conventionalcommits.org/):
+  `feat(cli): set the polling rate`, `fix(cli): exit with code 2 on an unknown command`,
+  `docs: ...`, `test: ...`, `refactor: ...`, `chore: ...`.
+- **`feat`, `fix` and `perf` descriptions are written for users**: they
+  become the changelog and the "What's new" notes ([cliff.toml](cliff.toml),
+  [docs/RELEASING.md](docs/RELEASING.md)). Imperative mood, the effect a
+  user notices, no internal names (types, crates, functions). The scope is
+  fine; it is shown in bold.
+
+  ```text
+  good: fix(app): keep the battery level visible after the headset sleeps
+  bad:  fix(app): reset BatteryCache in on_suspend
+  ```
+
+  Every other type (`refactor`, `test`, `chore`, `docs`, `ci`, `style`,
+  `build`) stays out of the changelog, so write those for developers.
+- **Breaking changes** get a `!` after the type or scope
+  (`feat(cli)!: rename the --dev option to --device`), optionally with a
+  `BREAKING CHANGE: <what the user has to do>` footer. They are listed first
+  in the changelog, whatever their type.
+- Allowed types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `chore`,
+  `ci`, `build`, `style`, `revert`. Scopes are lowercase
+  (`fix(app): ...`). Merge, `git revert` and `fixup!`/`squash!` messages
+  are accepted too. The commit-msg hook and CI check this (see
+  "Guardrails").
+- One logical change per commit.
+- Run `scripts/check.ps1` (or `scripts/check.sh` on Linux) before every
+  commit. All four steps must pass. The pre-commit hook does it for you.
+
+## Guardrails
+
+Automatic checks that keep the project from drifting. Enable the local hooks
+once after cloning: `.\scripts\setup-hooks.ps1` (sets `core.hooksPath` to
+`.githooks`). Never bypass a hook (`git commit --no-verify`): fix the
+problem instead.
+
+| Check | Where it runs | Run it locally |
+|-------|---------------|----------------|
+| fmt, clippy, test, doc | pre-commit hook; CI `checks` (Linux) and `windows` | `.\scripts\check.ps1` |
+| Commit messages (Conventional Commits) | commit-msg hook; CI `commit messages` (every commit of a pull request) | `sh scripts/check-commit-msg.sh <file>` or `--range main..HEAD` |
+| Size budget of `omnigear-app.exe` | CI `windows` | `cargo build --release --locked -p omnigear-app`, then `.\scripts\size-check.ps1` |
+| Screenshots (main page and gallery, en and pl) | CI `windows`, artifact `screenshots` | `.\scripts\screenshots.ps1` (PNGs in `target/screenshots`) |
+| MSRV (`rust-version` in `Cargo.toml`) | CI `msrv` (Windows) | `cargo +<rust-version> check --workspace --all-targets --locked` |
+| Licenses, RustSec advisories, duplicate crates, sources | CI `cargo-deny` (Linux); advisories also weekly (`security-audit.yml`) | `cargo install --locked cargo-deny`, then `cargo deny check` |
+| Workflow security and mistakes (zizmor, actionlint) | CI `Workflow lint`, when `.github/` changes | in WSL: `uvx zizmor .github`, `uvx --from actionlint-py actionlint` |
+| Dependency updates | Dependabot, weekly pull requests | - |
+
+Where each rule lives, so it is defined only once:
+
+- **Commit messages**: `scripts/check-commit-msg.sh` (the types and the
+  pattern). The hook `.githooks/commit-msg` and the CI job both call it.
+- **Size budget**: `$BudgetMiB` in `scripts/size-check.ps1`. Raising it is a
+  deliberate decision: its own commit (`build: raise the size budget to
+  ...`) whose message says what grew and why that is worth it. Never raise
+  it in the same commit as the code that needs it.
+- **Dependencies**: `deny.toml`. Allowed licenses must be compatible with
+  GPL-3.0-or-later. A license that only one crate needs goes into
+  `[[licenses.exceptions]]` for that crate, and every ignored advisory has a
+  reason and an expiry date.
+- **MSRV**: `rust-version` in the root `Cargo.toml`; CI reads it from there.
+- **Dependabot**: `.github/dependabot.yml`. Its commits are `build(deps)`
+  (crates) and `ci(deps)` (actions), so they pass the commit check and stay
+  out of the changelog.
+
+## Firmware
+
+Never write code that flashes, writes or modifies device firmware, and never
+send commands whose effect you do not understand. If a protocol command is
+unknown, document it and leave it alone.

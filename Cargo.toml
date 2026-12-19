@@ -1,0 +1,119 @@
+# OmniGear workspace root.
+#
+# This is a *virtual* workspace: it has no [package] of its own, only member
+# crates under `crates/`. Shared settings live here so every crate stays
+# consistent and each crate's Cargo.toml stays short.
+
+[workspace]
+members = ["crates/*"]
+# Resolver "3" is the default for edition 2024; it is also MSRV-aware when
+# picking dependency versions.
+resolver = "3"
+
+# Inherited by members via `field.workspace = true`.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Minimum supported Rust version: the stable release that was current when it
+# was last bumped. Bumped deliberately, never by accident (CONTRIBUTING.md,
+# "Modern Rust").
+rust-version = "1.100"
+# SPDX expression; the full text is in LICENSE.
+license = "GPL-3.0-or-later"
+# Not published to crates.io yet.
+publish = false
+
+# Every external dependency is declared here exactly once, with its version.
+# Member crates refer to it with `dep.workspace = true`.
+[workspace.dependencies]
+# Derive macro for library error enums (see CONTRIBUTING.md, "Errors").
+thiserror = "2"
+# Bindings to the Windows API, used only by omnigear-win (the one crate
+# with `unsafe`): Win32 windowing, Direct2D for drawing, DirectWrite for
+# text, DWM for the dark title bar and Mica, WIC for PNG screenshots,
+# Globalization for the user's language. Each
+# API area is a feature; only the ones we call are enabled, which keeps
+# build time and binary size down. The standard library has no GUI, so
+# there is no way around it; it is Microsoft's official crate.
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The 2D point type (`Vector2`) that the Direct2D functions of `windows`
+# take. `windows` uses it without re-exporting it; same version as `windows`.
+windows-numerics = "0.101.0"
+# Installer and in-app updates for omnigear-app (Setup.exe, delta updates
+# from GitHub Releases). The `vpk` CLI in .github/workflows/release.yml must
+# use the same version.
+velopack = "1.2.161"
+# Build dependency of omnigear-app: compiles its .rc file (the app icon)
+# with the Windows SDK resource compiler and links it into the exe, so
+# Explorer, the taskbar and the installer show the icon. Cargo cannot do
+# this itself; on other systems it does nothing.
+embed-resource = "3.0.12"
+
+[workspace.lints.rust]
+# No `unsafe` in our code. "deny" and not "forbid", so that exactly one crate
+# can opt out: omnigear-win, the thin layer over the Windows API, which
+# cannot avoid `unsafe` and says so with a crate-level
+# `#![expect(unsafe_code, reason = "...")]`. Every other crate root has
+# `#![forbid(unsafe_code)]`, which nothing inside it can override
+# (CONTRIBUTING.md, "Modern Rust").
+unsafe_code = "deny"
+# Every public item must be documented.
+missing_docs = "warn"
+# Modern idioms (e.g. explicit `'_` lifetimes). A lint *group*, so it gets a
+# lower priority than single lints and individual lints can override it.
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Default and pedantic groups: stricter style and correctness hints.
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Library code must return errors instead of crashing.
+# (Allowed inside tests by clippy.toml.)
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# No unfinished code or debug prints may be committed.
+todo = "warn"
+dbg_macro = "warn"
+# Silence lints with `#[expect(lint, reason = "...")]`, never `#[allow]`:
+# `expect` warns once the silenced lint no longer fires, so stale exceptions
+# do not pile up, and the reason documents why the exception exists.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Only omnigear-win has `unsafe`. Every `unsafe` block there must say why it
+# is sound (`// SAFETY: ...`) and do only one unsafe operation, so each
+# reason covers exactly one call.
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# Small, fast release binaries. The installer and every update download
+# them, so size matters more than build time.
+[profile.release]
+# Optimize for size; the app is not CPU bound.
+opt-level = "s"
+# Whole-program optimization across crates: smaller and faster code.
+lto = true
+# One codegen unit lets LTO see everything (slower build, smaller binary).
+codegen-units = 1
+# No debug symbols in the shipped executables.
+strip = true
+# A panic ends the program right away instead of unwinding: smaller code.
+# Neither our code nor Velopack catch panics (no `catch_unwind`), so nothing
+# relies on unwinding. Tests use their own profile and still unwind.
+panic = "abort"

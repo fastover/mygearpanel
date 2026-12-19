@@ -1,0 +1,3 @@
+// Windows resources of omnigear-app.exe, embedded by build.rs.
+// The id 1 is ICON_RESOURCE_ID in src/lib.rs; the window loads the icon by it.
+1 ICON "../../assets/icon/omnigear.ico"

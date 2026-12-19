@@ -1,0 +1,87 @@
+# git-cliff configuration: turns Conventional Commits into CHANGELOG.md.
+#
+# The generated text is a draft. Before every release a human reads it,
+# rewrites what users would not understand and adds a short summary on top
+# (docs/RELEASING.md). The release workflow then reuses that section for
+# the GitHub Release and the Velopack release notes.
+
+[changelog]
+# The top of CHANGELOG.md. It ends with the `## [Unreleased]` heading, so
+# `git cliff --prepend` always inserts the new release below it and the
+# Unreleased heading stays on top. `git cliff --prepend` finds the old
+# header by this exact text, so CHANGELOG.md must start with it unchanged.
+header = """
+# Changelog
+
+All notable changes to OmniGear, newest first. Generated from commits with
+[git-cliff](https://git-cliff.org), then edited by hand before each release
+(see [docs/RELEASING.md](docs/RELEASING.md)).
+
+## [Unreleased]
+"""
+
+# One release. Without a version (`git cliff --unreleased`) only the
+# entries are printed, as a preview of what goes under "Unreleased".
+# Breaking changes come first, whatever their type; the other sections
+# follow in the order of their number prefix (see commit_parsers).
+# `{%-` and `-%}` remove the line break next to a tag, so each tag can sit
+# on its own line without leaving blank lines in the output.
+body = """
+{%- macro entry(commit) -%}
+- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}{{ commit.message | upper_first }}
+{%- endmacro entry -%}
+
+{% if version -%}
+## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% endif -%}
+
+{% set breaking = commits | filter(attribute="breaking", value=true) -%}
+{% if breaking | length > 0 %}
+### Breaking changes
+{% for commit in breaking %}
+{{ self::entry(commit=commit) }}
+{%- if commit.breaking_description and commit.breaking_description != commit.message %}
+  {{ commit.breaking_description }}
+{%- endif %}
+{%- endfor %}
+{% endif -%}
+
+{% for group, group_commits in commits | filter(attribute="breaking", value=false) | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+{% for commit in group_commits %}
+{{ self::entry(commit=commit) }}
+{%- endfor %}
+{% endfor -%}
+"""
+
+# Keep the blank lines of the template; they separate the releases.
+trim = false
+
+[git]
+# Only Conventional Commits count; anything else is left out.
+conventional_commits = true
+filter_unconventional = true
+
+# Which commit type lands in which section. The first matching rule wins.
+# The `<!-- n -->` prefix only orders the sections; the template strips it.
+commit_parsers = [
+  # Release commits only bump the version.
+  { message = "^chore: release", skip = true },
+  # What users notice.
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^fix", group = "<!-- 1 -->Bug fixes" },
+  { message = "^perf", group = "<!-- 2 -->Performance" },
+  # Everything else is internal: refactor, test, chore, docs, ci, style,
+  # build, ...
+  { message = ".*", skip = true },
+]
+
+# A breaking change is always listed, even with a skipped type
+# (`refactor!: ...`), because users have to act on it.
+protect_breaking_commits = true
+
+# Release tags look like v1.2.3.
+tag_pattern = "v[0-9].*"
+
+# Oldest first inside a section, so entries read in the order they happened.
+sort_commits = "oldest"

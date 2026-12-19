@@ -1,0 +1,42 @@
+# Weekly dependency updates as pull requests, for versions that are at least
+# a week old (cooldown: a compromised release is usually found and pulled
+# within days; security updates come right away). Minor and patch updates of one
+# ecosystem come together in one pull request; major updates come one by one.
+# The commit messages follow Conventional Commits (they must pass the commit
+# check) with types that stay out of the user changelog: `build(deps)` for
+# crates, `ci(deps)` for GitHub Actions.
+#
+# The `velopack` crate and VPK_VERSION in release.yml must have the same
+# version (docs/RELEASING.md): update VPK_VERSION in the velopack pull
+# request before merging it.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "build"
+      include: "scope"
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "ci"
+      include: "scope"
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"

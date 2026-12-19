@@ -1,0 +1,83 @@
+//! Reusable widgets: the only building blocks of the app's screens.
+//!
+//! Every visual element is a widget in its own file here. A widget is a
+//! small builder that turns into an [`Element`](crate::Element), either a
+//! leaf that paints itself or a stack composed of other widgets
+//! ([`StatTile`] is a [`Card`] holding [`Icon`]s and [`Label`]s). Widgets
+//! take every color and size from the [`Theme`](crate::Theme).
+//!
+//! A line chart (for battery history, DPI curves) will be the next widget:
+//! `chart.rs` here, drawing with [`Canvas::polyline`](crate::Canvas::polyline)
+//! and a gradient fill.
+
+mod button;
+mod card;
+mod icon;
+mod label;
+mod pill;
+mod progress_bar;
+mod ring_gauge;
+mod segmented_control;
+mod stat_tile;
+mod surface;
+mod tabs;
+
+pub use button::{Button, ButtonVariant};
+pub use card::Card;
+pub use icon::{Icon, IconTone};
+pub use label::Label;
+pub use pill::Pill;
+pub use progress_bar::ProgressBar;
+pub use ring_gauge::RingGauge;
+pub use segmented_control::SegmentedControl;
+pub use stat_tile::StatTile;
+pub use surface::{Surface, SurfaceTone};
+pub use tabs::Tabs;
+
+/// Helpers shared by the widget tests.
+#[cfg(test)]
+mod test_support {
+    use crate::canvas::RecordingCanvas;
+    use crate::element::{Element, Interaction};
+    use crate::geometry::{Point, Rect, Size};
+    use crate::theme::Theme;
+
+    /// Lays `element` out at the origin in `size`, paints it with `hovered`
+    /// under the mouse (if any), and returns it with the recorded calls.
+    pub(super) fn render<Msg>(
+        element: impl Into<Element<Msg>>,
+        size: Size,
+        hovered: Option<Point>,
+    ) -> (Element<Msg>, RecordingCanvas) {
+        let theme = Theme::dark();
+        let mut canvas = RecordingCanvas::new();
+        let mut element = element.into();
+        element.layout(
+            Rect::from_origin_size(Point::default(), size),
+            &mut canvas,
+            &theme,
+        );
+        let interaction = Interaction {
+            hovered: hovered.and_then(|point| element.hit_test(point)),
+            pressed: None,
+        };
+        element.paint(&mut canvas, &theme, &interaction);
+        (element, canvas)
+    }
+
+    /// Returns the message of the clickable element at `point`.
+    pub(super) fn message_at<Msg: Clone>(element: &Element<Msg>, point: Point) -> Option<Msg> {
+        element
+            .hit_test(point)
+            .and_then(|id| element.message(id).cloned())
+    }
+
+    /// Returns the natural size of `element`.
+    pub(super) fn measure<Msg>(element: &Element<Msg>) -> Size {
+        element.measure(
+            Size::new(1000.0, 1000.0),
+            &mut RecordingCanvas::new(),
+            &Theme::dark(),
+        )
+    }
+}

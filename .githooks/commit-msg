@@ -1,0 +1,5 @@
+#!/bin/sh
+# Rejects commit messages that are not Conventional Commits. The rule itself
+# lives in scripts/check-commit-msg.sh (CI uses the same script).
+# Enabled by scripts/setup-hooks.ps1. Never bypass it with --no-verify.
+exec sh scripts/check-commit-msg.sh "$1"

@@ -1,0 +1,47 @@
+# Lints the GitHub Actions setup whenever something under .github/ changes:
+# zizmor finds security problems (template injection, broad permissions,
+# unpinned actions, ...), actionlint finds mistakes (syntax, expressions,
+# shell scripts). Locally (Python tools, so in WSL on Windows):
+#   uvx zizmor .github
+#   uvx --from actionlint-py actionlint
+name: Workflow lint
+
+on:
+  push:
+    paths:
+      - ".github/**"
+  pull_request:
+    paths:
+      - ".github/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-lint-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIZMOR_VERSION: 1.33.1
+  ACTIONLINT_PY_VERSION: 1.7.12.25
+
+jobs:
+  lint:
+    name: zizmor, actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # pipx is preinstalled on GitHub's Ubuntu runners. The token enables
+      # zizmor's online audits (e.g. that every pinned SHA really belongs to
+      # its action); it only needs read access.
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run "zizmor==$ZIZMOR_VERSION" --format=github .github
+
+      - name: actionlint
+        run: pipx run --spec "actionlint-py==$ACTIONLINT_PY_VERSION" actionlint

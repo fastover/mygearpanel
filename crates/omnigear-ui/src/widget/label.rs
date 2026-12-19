@@ -1,0 +1,109 @@
+//! Text.
+
+use crate::canvas::{Canvas, TextAlign, TextMeasure};
+use crate::element::{Draw, Element, State};
+use crate::geometry::{Rect, Size};
+use crate::theme::{TextRole, Theme};
+
+/// A piece of text whose look comes from its [`TextRole`].
+///
+/// Long text wraps at the width of its parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    text: String,
+    role: TextRole,
+    align: TextAlign,
+}
+
+impl Label {
+    /// Creates body text.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            role: TextRole::Body,
+            align: TextAlign::Start,
+        }
+    }
+
+    /// Returns the label with role `role`.
+    #[must_use]
+    pub fn role(mut self, role: TextRole) -> Self {
+        self.role = role;
+        self
+    }
+
+    /// Returns the label with alignment `align`.
+    #[must_use]
+    pub fn align(mut self, align: TextAlign) -> Self {
+        self.align = align;
+        self
+    }
+}
+
+impl Draw for Label {
+    fn measure(&self, available: Size, text: &mut dyn TextMeasure, theme: &Theme) -> Size {
+        let style = theme.text_style(self.role);
+        text.measure_text(&self.text, &style, available.width)
+    }
+
+    fn paint(&self, rect: Rect, canvas: &mut dyn Canvas, theme: &Theme, _state: State) {
+        let style = theme.text_style(self.role).aligned(self.align);
+        canvas.text(&self.text, rect, &style);
+    }
+}
+
+impl<Msg> From<Label> for Element<Msg> {
+    fn from(label: Label) -> Self {
+        Self::leaf(label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::DrawCall;
+    use crate::geometry::Point;
+    use crate::widget::test_support::{measure, message_at, render};
+
+    #[test]
+    fn label_paints_text_in_role_style() {
+        let theme = Theme::dark();
+
+        let (_, canvas) = render::<u8>(
+            Label::new("Hello").role(TextRole::Caption),
+            Size::new(100.0, 20.0),
+            None,
+        );
+
+        let [DrawCall::Text { text, style, .. }] = canvas.calls() else {
+            panic!("unexpected calls: {:?}", canvas.calls());
+        };
+        assert_eq!(text, "Hello");
+        assert_eq!(*style, theme.text_style(TextRole::Caption));
+    }
+
+    #[test]
+    fn label_measures_its_text() {
+        let label: Element<u8> = Label::new("abcd").into();
+
+        let size = measure(&label);
+
+        assert_eq!(size, Size::new(28.0, 17.5));
+    }
+
+    #[test]
+    fn label_is_not_clickable() {
+        let (element, _) = render::<u8>(Label::new("Hello"), Size::new(100.0, 20.0), None);
+
+        assert_eq!(message_at(&element, Point::new(5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn label_with_click_message_is_clickable() {
+        let label = Element::from(Label::new("Hello")).on_click(4);
+
+        let (element, _) = render(label, Size::new(100.0, 20.0), None);
+
+        assert_eq!(message_at(&element, Point::new(5.0, 5.0)), Some(4));
+    }
+}

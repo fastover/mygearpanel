@@ -1,0 +1,43 @@
+# Renders the main page and the widget gallery in every language to PNG
+# files with `omnigear-app --screenshot`, so the look can be reviewed without
+# opening a window. CI uploads them as the "screenshots" artifact.
+#
+# A runner without the Windows 11 icon font still renders (the app falls back
+# to another font); only an error exit of the app or a missing PNG fails.
+#
+# Usage (from PowerShell, in the repository):
+#   cargo build --release --locked -p omnigear-app
+#   .\scripts\screenshots.ps1                 PNGs go to target/screenshots
+#   .\scripts\screenshots.ps1 <path-to-exe>   use another build
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path $PSScriptRoot -Parent)
+
+$exe = if ($args.Count -gt 0) { $args[0] } else { 'target/release/omnigear-app.exe' }
+if (-not (Test-Path $exe)) {
+    [Console]::Error.WriteLine("$exe not found. Build it first: cargo build --release --locked -p omnigear-app")
+    exit 2
+}
+$outDir = 'target/screenshots'
+New-Item -ItemType Directory -Force $outDir | Out-Null
+
+$pages = [ordered]@{ main = @(); gallery = @('--gallery') }
+$failed = $false
+foreach ($lang in 'en', 'pl') {
+    foreach ($page in $pages.Keys) {
+        $png = Join-Path $outDir "$page-$lang.png"
+        Remove-Item $png -ErrorAction SilentlyContinue
+        $arguments = @('--screenshot', $png, '--lang', $lang) + $pages[$page]
+        # The release build is a GUI program: `&` would not wait for it and
+        # would not get its exit code, Start-Process -Wait does both.
+        $process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -NoNewWindow
+        if ($process.ExitCode -ne 0 -or -not (Test-Path $png)) {
+            Write-Host "FAIL $png (exit code $($process.ExitCode))" -ForegroundColor Red
+            $failed = $true
+            continue
+        }
+        Write-Host "OK   $png"
+    }
+}
+if ($failed) {
+    exit 1
+}

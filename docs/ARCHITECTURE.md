@@ -1,0 +1,148 @@
+# Architecture
+
+OmniGear is split into layers. Each layer only depends on the layers below it.
+
+```text
++-----------------------------------------------+
+|  frontends      omnigear-app  (desktop app)   |  user input, output
+|                 omnigear-cli                  |
++-----------------------------------------------+
+|  UI             omnigear-win  (Windows only)  |  window, Direct2D,
+|                 omnigear-ui   (any OS)        |  widgets, layout,
+|                 omnigear-i18n (any OS)        |  texts (en, pl)
++-----------------------------------------------+
+|  drivers        omnigear-logitech, ...        |  vendor protocols
+|                 (one crate per protocol)      |  bytes <-> Settings
++-----------------------------------------------+
+|  transports     omnigear-hid (wraps hidapi)   |  the ONLY code that
+|                 MockTransport (tests)         |  talks to devices
++-----------------------------------------------+
+|  core           omnigear-core                 |  types and traits,
+|                 Setting, Device, Transport    |  no I/O
++-----------------------------------------------+
+```
+
+The UI crates sit beside the device stack rather than on top of it: they
+know nothing about devices, and the drivers know nothing about windows. Only
+`omnigear-app` uses both.
+
+## Layers
+
+- **core** (`omnigear-core`): the vocabulary. `Setting` and validated value
+  types (`Dpi`, `PollingRate`), the `Device` trait every driver implements,
+  the `Transport` trait every connection implements, and the shared `Error`.
+  No OS calls, no vendor knowledge. It also holds `connected_devices`, the
+  one list of devices every frontend shows; it moves to a crate above the
+  drivers once the first driver exists.
+- **transports**: implementations of `Transport`. The future `omnigear-hid`
+  crate wraps hidapi and is the only place that opens devices. `MockTransport`
+  (in core, behind the `testing` feature) records writes and replays answers
+  for tests.
+- **drivers**: one crate per vendor protocol (e.g. Logitech HID++ 2.0,
+  Corsair Bragi). A driver turns a `Setting` into reports and sends them
+  through a `Transport` it is given. Drivers are generic over `Transport`, so
+  they are fully testable without hardware. Every driver crate has the same
+  layout (`protocol.rs`, `models.rs`, `driver.rs`, see CONTRIBUTING.md);
+  [ADDING_A_DEVICE.md](ADDING_A_DEVICE.md) is the recipe for a new device.
+- **UI**: the app's own lightweight native UI, no toolkit and no web engine.
+  - `omnigear-ui`: platform independent, safe Rust, tested on any OS. Design
+    tokens (`theme`), geometry in DIPs, the drawing API (`Canvas`), the
+    element tree with layout and hit testing (`element`), the Elm-style loop
+    with hover, press, keyboard focus and scrolling (`program`), and the
+    reusable widgets (`widget`: `Label`, `Icon`, `Card`, `Button`,
+    `SegmentedControl`, `Tabs`, `ProgressBar`, `RingGauge`, `StatTile`,
+    `Pill`). A line chart (battery history, DPI curves) will be the next
+    widget, `widget/chart.rs`, drawn with `Canvas::polyline` and a gradient.
+  - `omnigear-win`: the Windows backend and the only crate with `unsafe`.
+    It creates a per-monitor-DPI-aware Win32 window with a dark title bar
+    (Mica on Windows 11), implements `Canvas` with Direct2D and DirectWrite
+    (recreating the render target when the graphics device is lost), turns
+    mouse and keyboard messages into `InputEvent`s, and renders a tree to a
+    PNG file through WIC for `--screenshot`, and tells the Windows display
+    language (`user_language`). On other systems it is empty.
+  - `omnigear-i18n`: every user-visible text, English and Polish. One
+    `Strings` struct with a field per text and one `const` per language, so
+    a missing translation is a compile error; no files are loaded at run
+    time and there are no dependencies. Plural forms come from
+    `Language::plural`. The app picks the language from `--lang`, then
+    the Windows display language, then English, and keeps it in its
+    `Model`, so switching it in the "About" card redraws every text at once.
+- **frontends**: they find devices, ask the user what to change, call
+  `Device::apply`, and show results or errors. No protocol logic.
+  - `omnigear-app`: the desktop app users install. Its model, messages,
+    `update` and `view` live in the crate's library part and are unit
+    tested; `main.rs` hands them to `omnigear_win::run_app`. `--gallery`
+    shows every widget with sample values, `--screenshot <path>` renders the
+    page to a PNG file instead of opening a window.
+  - `omnigear-cli`: the `omnigear` command, for scripting and debugging.
+
+## UI flow (Elm architecture)
+
+The app keeps all state in one `Model`. The screen is a pure function of it,
+rebuilt after every change; nothing in the element tree is mutated by hand.
+
+```text
+             Win32 message (WM_LBUTTONUP, WM_KEYDOWN, ...)
+                              |
+                omnigear-win  v  pixels -> DIPs
+                       InputEvent
+                              |
+   omnigear-ui  Program::handle: hit test -> WidgetId -> Msg
+                              |
+   omnigear-app  update(&mut Model, Msg) -> Effect
+                   |                         |
+                   |          Effect::CheckForUpdates: worker thread
+                   |                         |  ... network ...
+                   |          Proxy::send(Msg::UpdateChecked) -> WM_APP
+                   v                         |
+   omnigear-app  view(&Model) -> Element<Msg>  <---- (same loop)
+                              |
+   omnigear-ui  measure + layout (Theme, TextMeasure)
+                              |
+   omnigear-win  WM_PAINT: Element::paint -> Canvas (Direct2D)
+```
+
+- Widgets only describe; they take every color and size from the `Theme`
+  and draw only through `Canvas`, so a `RecordingCanvas` can check in a test
+  exactly what they draw.
+- Blocking work never runs on the UI thread. `update` returns an `Effect`;
+  the caller starts it on a worker thread, which reports back with a message
+  through a `Proxy` (a channel plus a posted window message that wakes the
+  UI thread).
+
+## Updates
+
+The app installs and updates itself with [Velopack](https://velopack.io):
+
+```text
+git tag v0.2.0 + push
+  -> .github/workflows/release.yml (Windows runner)
+     checks tag == workspace version, tests, builds omnigear-app.exe
+  -> vpk pack: Setup.exe, full package, delta from the previous release
+  -> vpk upload: GitHub Release v0.2.0
+  -> installed app: "Check for updates" (updates.rs) asks GitHub Releases
+```
+
+- `VelopackApp::build().run()` is the first call in `main`: during install,
+  update and uninstall Velopack starts the app with special arguments and
+  handles them before any window opens.
+- `updates::check_for_updates` asks GitHub Releases (the repository in
+  `updates::REPOSITORY_URL`) and runs on a worker thread, so the window never
+  freezes. Errors are shown as text. A build started with `cargo run` is not
+  installed, so its check reports exactly that.
+- Downloading and applying an update (and restarting) comes next; Velopack
+  provides both.
+
+Cutting a release: [RELEASING.md](RELEASING.md).
+
+## Roadmap
+
+1. **Logitech** PRO X SUPERLIGHT 2: HID++ 2.0 basics (feature discovery),
+   then DPI and polling rate.
+2. **Corsair** K100 RGB and Virtuoso: Bragi protocol, starting with simple
+   properties (polling rate, brightness), later lighting.
+3. **Turtle Beach** Stealth Pro: protocol unknown. Reverse engineer it with
+   USB captures of the vendor app, document findings in
+   `docs/protocols/turtle-beach.md` before writing a driver.
+
+The `omnigear-hid` crate is added together with the first real driver.

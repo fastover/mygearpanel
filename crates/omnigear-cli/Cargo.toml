@@ -1,0 +1,18 @@
+[package]
+name = "omnigear-cli"
+description = "Command line frontend of OmniGear."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "omnigear"
+path = "src/main.rs"
+
+[dependencies]
+omnigear-core = { path = "../omnigear-core" }
+
+[lints]
+workspace = true

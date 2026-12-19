@@ -1,0 +1,18 @@
+[package]
+name = "omnigear-win"
+description = "Windows backend of the OmniGear app: window, Direct2D drawing, DirectWrite text."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# On other systems the crate is empty, so the workspace still builds there.
+[target.'cfg(windows)'.dependencies]
+omnigear-ui = { path = "../omnigear-ui" }
+thiserror.workspace = true
+windows.workspace = true
+windows-numerics.workspace = true
+
+[lints]
+workspace = true

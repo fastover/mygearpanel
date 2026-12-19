@@ -1,0 +1,37 @@
+# Runs every check on Windows, natively: fmt, clippy, test, doc.
+# Linux has the same steps in scripts/check.sh (CI runs both).
+#
+# Usage (from PowerShell, in the repository):
+#   .\scripts\check.ps1          run all checks
+#   .\scripts\check.ps1 --fix    format the code in place
+$ErrorActionPreference = 'Stop'
+Set-Location (Split-Path $PSScriptRoot -Parent)
+
+if ($args -contains '--fix') {
+    cargo fmt --all
+    exit $LASTEXITCODE
+}
+if ($args.Count -gt 0) {
+    [Console]::Error.WriteLine("Unknown argument(s): $args. Use --fix or nothing.")
+    exit 2
+}
+
+# Each step: name and the command to run. Warnings count as errors.
+$env:RUSTDOCFLAGS = '-D warnings'
+$steps = [ordered]@{
+    fmt    = { cargo fmt --all --check }
+    clippy = { cargo clippy --workspace --all-targets --locked -q -- -D warnings }
+    test   = { cargo test --workspace --locked -q }
+    doc    = { cargo doc --workspace --no-deps --locked -q }
+}
+
+foreach ($name in $steps.Keys) {
+    Write-Host "==> $name"
+    & $steps[$name]
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL $name" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "OK   $name" -ForegroundColor Green
+}
+Write-Host 'ALL CHECKS PASSED' -ForegroundColor Green

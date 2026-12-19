@@ -1,0 +1,105 @@
+//! A horizontal bar showing how far something has got.
+
+use crate::canvas::{Canvas, Fill, LinearGradient, TextMeasure};
+use crate::element::{Draw, Element, Length, State};
+use crate::geometry::{Point, Rect, Size};
+use crate::theme::Theme;
+
+/// A rounded bar, filled with the accent color from the left up to its
+/// value. It takes the full width of its parent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgressBar {
+    value: f32,
+}
+
+impl ProgressBar {
+    /// Creates a bar filled to `value`, from 0.0 (empty) to 1.0 (full).
+    ///
+    /// Values outside that range are clamped; NaN counts as empty.
+    #[must_use]
+    pub fn new(value: f32) -> Self {
+        Self {
+            value: clamp_fraction(value),
+        }
+    }
+}
+
+impl Draw for ProgressBar {
+    fn measure(&self, _available: Size, _text: &mut dyn TextMeasure, theme: &Theme) -> Size {
+        Size::new(0.0, theme.metrics.progress_height)
+    }
+
+    fn paint(&self, rect: Rect, canvas: &mut dyn Canvas, theme: &Theme, _state: State) {
+        let colors = &theme.colors;
+        let radius = theme.radii.full.min(rect.height / 2.0);
+        canvas.fill_rect(rect, radius, Fill::Solid(colors.track));
+        if self.value > 0.0 {
+            // Never narrower than it is high, so the rounded ends stay round.
+            let width = (rect.width * self.value).max(rect.height).min(rect.width);
+            let (filled, _) = rect.split_left(width);
+            let gradient = LinearGradient {
+                start: Point::new(filled.x, filled.y),
+                end: Point::new(filled.right(), filled.y),
+                from: colors.accent_pressed,
+                to: colors.accent,
+            };
+            canvas.fill_rect(filled, radius, Fill::Gradient(gradient));
+        }
+    }
+}
+
+impl<Msg> From<ProgressBar> for Element<Msg> {
+    fn from(bar: ProgressBar) -> Self {
+        Self::leaf(bar).width(Length::Fill)
+    }
+}
+
+/// Returns `value` limited to 0.0..=1.0, with NaN as 0.0.
+pub(crate) fn clamp_fraction(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::DrawCall;
+    use crate::widget::test_support::{message_at, render};
+
+    #[test]
+    fn progress_bar_paints_track_and_partial_fill() {
+        let theme = Theme::dark();
+
+        let (_, canvas) = render::<u8>(ProgressBar::new(0.25), Size::new(200.0, 6.0), None);
+
+        assert_eq!(canvas.fill_colors(), vec![theme.colors.track]);
+        let Some(DrawCall::FillRect { rect, fill, .. }) = canvas.calls().last() else {
+            panic!("unexpected calls: {:?}", canvas.calls());
+        };
+        assert_eq!(rect.width, 50.0);
+        assert!(matches!(fill, Fill::Gradient(_)));
+    }
+
+    #[test]
+    fn progress_bar_empty_paints_only_track() {
+        let (_, canvas) = render::<u8>(ProgressBar::new(0.0), Size::new(200.0, 6.0), None);
+
+        assert_eq!(canvas.calls().len(), 1);
+    }
+
+    #[test]
+    fn progress_bar_value_is_clamped() {
+        assert_eq!(ProgressBar::new(1.5), ProgressBar::new(1.0));
+        assert_eq!(ProgressBar::new(f32::NAN), ProgressBar::new(0.0));
+    }
+
+    #[test]
+    fn progress_bar_is_not_clickable() {
+        let (element, _) = render::<u8>(ProgressBar::new(0.5), Size::new(200.0, 6.0), None);
+
+        assert_eq!(message_at(&element, Point::new(10.0, 3.0)), None);
+    }
+}
