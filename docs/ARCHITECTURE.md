@@ -166,14 +166,15 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   (`omnigear-app/src/devices.rs`), started when the window is shown. It takes
   `devices::Command`s (`Effect::ApplySetting` becomes `Command::Apply`) and
   reports `Msg::SearchingDevices`, `Msg::DevicesChanged` (only when the list
-  changed), `Msg::ApplyFailed`, `Msg::SaveFailed` and `Msg::GHubRunning`;
+  changed), `Msg::ApplyFailed`, `Msg::SaveFailed` and `Msg::VendorAppsRunning`;
   failures are data (`DeviceFailure`, `SaveFailure`) that the page words in
   its language. It sends the saved settings again on every connect (start,
   `DeviceEvent::Connected`, a rescan that finds the device, G HUB closed) and
-  lists the HID devices again when told to (a device of the vendor arrived, a
-  link went down within 5 s of that, a handle was lost or failed, a waiting
-  mouse woke up, the window was shown while there is no device or one is not
-  connected), skipping connected devices before anything is sent to them. A
+  lists the HID devices again when told to (a device of a supported vendor
+  arrived, a link went down within 5 s of that, a handle was lost or failed,
+  a waiting mouse woke up, the window was shown while there is no device, one
+  is not connected, or the last scan failed), skipping connected devices before
+  anything is sent to them. A
   failure (a lost handle, a rescan that leaves a slot without a handle or
   notes a failed probe step) plans the next rescan from one budget: at once,
   then after 1, 2 and 4 s (`RETRY_DELAYS`), then none. Every rescan uses a
@@ -191,17 +192,19 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   setting are merged, so only the latest value is sent. Between turns the
   worker sleeps until a device's HID read event (`Device::wait_handles`), a
   command (the UI's `wake::CommandSender` sets an event after every send and
-  when dropped), the exit of a running G HUB, the arrival of a device
-  (`Environment::arrival_handle`, `omnigear_win::DeviceArrivals`) or the
-  deadline of the settings file, a retry or a lost device (forgotten after 10
-  minutes, `FORGET_AFTER`); it has no poll period, so with nothing to save,
-  retry or forget it sleeps without a time limit. G HUB is looked for
-  (`Environment::watch_g_hub`, the process names in `G_HUB_PROCESSES`) at
-  start, on every rescan, on `DeviceEvent::Connected` and on
-  `Command::WindowShown` (the UI sends it when it shows its window, also when
-  a second copy of the app brought it up); while G HUB runs, the worker holds
-  its process open (`omnigear_win::ProcessWatch`) and waits on it with the
-  devices. The worker always appends a diagnostic log to
+  when dropped), the exit of a running vendor app, the arrival of a device of
+  any supported vendor (`Environment::arrival_handle`,
+  `omnigear_win::DeviceArrivals`) or the deadline of the settings file, a
+  retry or a lost device (forgotten after 10 minutes, `FORGET_AFTER`); it has
+  no poll period, so with nothing to save, retry or forget it sleeps without a
+  time limit. Vendor apps are looked for in one process snapshot
+  (`Environment::watch_vendor_apps`, using each driver crate's
+  `VENDOR_APP_PROCESSES`) at start, on every rescan, on
+  `DeviceEvent::Connected` and on `Command::WindowShown` (the UI sends it when
+  it shows its window, also when a second copy of the app brought it up);
+  while a vendor app runs, the worker holds its process open
+  (`omnigear_win::ProcessWatch`) and waits on it with the devices. The worker
+  always appends a diagnostic log to
   `%LOCALAPPDATA%\OmniGear\omnigear.log` (`devices::log_path`: raw
   notification bytes, device events, rescans, every value sent or read; no
   serial numbers), renamed to `omnigear.old.log` past 1 MiB (`LOG_LIMIT`);

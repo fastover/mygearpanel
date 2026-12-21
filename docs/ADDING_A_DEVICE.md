@@ -157,17 +157,18 @@ A second vendor needs more than its rows:
 - its own DEVICES.md drift test, like
   `crates/omnigear-logitech/tests/devices_doc.rs`, with its own markers in
   DEVICES.md;
-- the process names of its vendor app, next to `G_HUB_PROCESSES` in
+- the process names of its vendor app, exported as `VENDOR_APP_PROCESSES`
+  from the driver crate and registered as a `VendorApp` variant in
   `crates/omnigear-app/src/devices.rs`, so the app can warn while that app
-  runs. Today only G HUB is known. The worker does not poll for it: it
-  looks at start, on rescans, on connects and when the window is shown,
-  and holds a found process open until it exits
-  (`omnigear_win::ProcessWatch` takes any list of names). A matching
-  process that cannot be opened with `SYNCHRONIZE` (another user, a
-  higher integrity level) counts as not running;
-- its vendor ID, next to `LOGITECH_VENDOR_ID` in `omnigear-devices`, and a
-  watch for its arrivals in `SystemEnvironment` (same `devices.rs`;
-  `omnigear_win::DeviceArrivals` watches one vendor). Without it a device
+  runs. The worker does not poll for vendor apps: it checks all of them in one
+  process snapshot (`omnigear_win::ProcessWatch::find_groups`) at start, on
+  rescans, on connects and when the window is shown, and holds each found
+  process open until it exits. A matching process that cannot be opened with
+  `SYNCHRONIZE` (another user, a higher integrity level) counts as not
+  running;
+- its vendor ID, added to `SUPPORTED_VENDOR_IDS` in `omnigear-devices`
+  (`SystemEnvironment` passes the slice to `omnigear_win::DeviceArrivals::start`,
+  which watches arrivals across all listed vendors). Without it a device
   plugged in while the app runs is not found.
 
 ## 8. Implement or extend the driver

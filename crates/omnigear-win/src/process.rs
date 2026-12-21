@@ -1,5 +1,6 @@
 //! Checking whether a program is running, and waiting until it exits.
 
+use std::ops::ControlFlow;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
@@ -52,6 +53,38 @@ impl ProcessWatch {
         find_process(exe_names, Self::open)
     }
 
+    /// Finds at most one running process per group in `groups`, ignoring case,
+    /// from a single Windows process snapshot.
+    ///
+    /// The returned vector has the same length as `groups`; entry `i` is
+    /// `Some` if a running, openable process matched any executable name in
+    /// `groups[i]`.
+    #[must_use]
+    pub fn find_groups(groups: &[&[&str]]) -> Vec<Option<Self>> {
+        let mut results: Vec<Option<Self>> = (0..groups.len()).map(|_| None).collect();
+        if groups.is_empty() {
+            return results;
+        }
+        for_each_process(|entry| {
+            for (slot, names) in results.iter_mut().zip(groups.iter()) {
+                if slot.is_none()
+                    && names
+                        .iter()
+                        .any(|name| exe_name_matches(&entry.szExeFile, name))
+                    && let Some(watch) = Self::open(entry.th32ProcessID)
+                {
+                    *slot = Some(watch);
+                }
+            }
+            if results.iter().all(Option::is_some) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        results
+    }
+
     /// Opens the process with the ID `process_id` for waiting; `None` if it
     /// cannot be opened or has already exited (another handle may keep an
     /// exited process open).
@@ -78,8 +111,28 @@ impl ProcessWatch {
 /// a process with any of the executable names `exe_names`, ignoring case;
 /// `accept` gets its process ID.
 fn find_process<T>(exe_names: &[&str], mut accept: impl FnMut(u32) -> Option<T>) -> Option<T> {
+    let mut matched = None;
+    for_each_process(|entry| {
+        if exe_names
+            .iter()
+            .any(|name| exe_name_matches(&entry.szExeFile, name))
+            && let Some(accepted) = accept(entry.th32ProcessID)
+        {
+            matched = Some(accepted);
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    matched
+}
+
+/// Takes one Windows process snapshot and hands each entry to `visit` until
+/// `visit` breaks or the snapshot ends.
+fn for_each_process(mut visit: impl FnMut(&PROCESSENTRY32W) -> ControlFlow<()>) {
     // SAFETY: plain call; process id 0 means "all processes".
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return;
+    };
     // Closed when `owned` drops, after the loop.
     // SAFETY: `snapshot` is a new, valid handle that nothing else owns.
     let owned = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
@@ -91,17 +144,12 @@ fn find_process<T>(exe_names: &[&str], mut accept: impl FnMut(u32) -> Option<T>)
     // SAFETY: `snapshot` is open and `entry` a live local with its size set.
     let mut found = unsafe { Process32FirstW(snapshot, &raw mut entry) };
     while found.is_ok() {
-        if exe_names
-            .iter()
-            .any(|name| exe_name_matches(&entry.szExeFile, name))
-            && let Some(accepted) = accept(entry.th32ProcessID)
-        {
-            return Some(accepted);
+        if visit(&entry).is_break() {
+            break;
         }
         // SAFETY: as above.
         found = unsafe { Process32NextW(snapshot, &raw mut entry) };
     }
-    None
 }
 
 /// Tells whether the null-terminated UTF-16 name `entry` is `wanted`,
@@ -205,6 +253,19 @@ mod tests {
         let watch = ProcessWatch::find(&["no-such-program-omnigear.exe"]);
 
         assert!(watch.is_none());
+    }
+
+    #[test]
+    fn process_watch_find_groups_matches_multiple_groups_in_one_snapshot() {
+        let exe = std::env::current_exe().ok();
+        let name = exe.as_deref().and_then(std::path::Path::file_name);
+        let name = name.and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+
+        let watches = ProcessWatch::find_groups(&[&["no-such-program-omnigear.exe"], &[name]]);
+
+        assert_eq!(watches.len(), 2);
+        assert!(watches[0].is_none());
+        assert!(watches[1].is_some(), "{name} not found");
     }
 
     #[test]

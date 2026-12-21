@@ -178,6 +178,7 @@ mod tests {
                 strings.connection_wireless,
                 strings.connection_cable,
                 strings.g_hub_running,
+                strings.steelseries_gg_running,
                 strings.dismiss,
                 strings.failure_take_control,
                 strings.reason_not_connected,

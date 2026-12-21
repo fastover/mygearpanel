@@ -5,12 +5,16 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 
 use omnigear_app::app::{self, Model, Msg, Page};
-use omnigear_app::devices::{DeviceFailure, DeviceView, FailedAction, FailureReason, SaveFailure};
+use omnigear_app::devices::{
+    DeviceFailure, DeviceView, FailedAction, FailureReason, SaveFailure, VendorApp,
+};
 use omnigear_app::preferences::Preferences;
 use omnigear_app::sample::{SampleState, devices_in, sample_mouse};
 use omnigear_app::settings_store::DeviceKey;
 use omnigear_app::updates::{UpdateResult, UpdateStatus};
-use omnigear_core::{Battery, SettingKind};
+use omnigear_core::{
+    Battery, Capabilities, Connection, DeviceInfo, DeviceKind, OledSpec, SettingKind,
+};
 use omnigear_i18n::Language;
 
 /// How many mice the state `many-devices` has: more than the sidebar has
@@ -49,6 +53,8 @@ pub fn states(language: Language) -> Vec<State> {
     let available = UpdateStatus::Available {
         version: "0.2.0".to_owned(),
     };
+    let g_hub = Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]);
+    let gg = Msg::VendorAppsRunning(vec![VendorApp::SteelSeriesGg]);
 
     [
         ("no-device", main(Vec::new(), Vec::new())),
@@ -90,10 +96,14 @@ pub fn states(language: Language) -> Vec<State> {
                 [Msg::DeviceWorkerFailed(ErrorKind::OutOfMemory)],
             ),
         ),
-        ("g-hub", main(vec![mouse()], vec![Msg::GHubRunning(true)])),
+        ("g-hub", main(vec![mouse()], vec![g_hub.clone()])),
         (
             "g-hub-and-failure",
-            main(vec![mouse()], vec![Msg::GHubRunning(true), failure]),
+            main(vec![mouse()], vec![g_hub, failure]),
+        ),
+        (
+            "steelseries-gg",
+            main(vec![steelseries_keyboard()], vec![gg]),
         ),
         (
             "separate-xy",
@@ -124,6 +134,35 @@ pub fn states(language: Language) -> Vec<State> {
 /// Returns the sample mouse, connected and with every setting.
 pub fn mouse() -> DeviceView {
     sample_mouse()
+}
+
+/// Returns a sample wired SteelSeries Apex Pro keyboard.
+fn steelseries_keyboard() -> DeviceView {
+    DeviceView {
+        key: DeviceKey::new(0x1038, 0x1610),
+        info: DeviceInfo {
+            vendor_id: 0x1038,
+            product_id: 0x1610,
+            name: "Apex Pro".to_owned(),
+            kind: DeviceKind::Keyboard,
+        },
+        connection: Some(Connection::Wired),
+        last_connection: Connection::Wired,
+        capabilities: Capabilities {
+            dpi: None,
+            polling_rates: Vec::new(),
+            lift_off: false,
+            dpi_xy: false,
+            battery: false,
+            oled: Some(OledSpec {
+                width: 128,
+                height: 40,
+            }),
+        },
+        supported: Vec::new(),
+        settings: Vec::new(),
+        battery: None,
+    }
 }
 
 /// Returns a model showing `page` after `msgs`.

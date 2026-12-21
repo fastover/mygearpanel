@@ -33,6 +33,8 @@ pub(crate) const EN: Strings = Strings {
     rates_wired: "Rates of the cable connection",
     g_hub_running: "Logitech G HUB is running. OmniGear still works, but G HUB may overwrite \
                     these values.",
+    steelseries_gg_running: "SteelSeries GG is running. OmniGear still works, but SteelSeries GG \
+                             may overwrite the OLED display.",
     dismiss: "Dismiss",
     setting_dpi: "sensitivity",
     setting_dpi_xy: "X/Y sensitivity",

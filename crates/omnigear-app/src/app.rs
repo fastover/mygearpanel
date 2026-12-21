@@ -14,7 +14,9 @@ use omnigear_ui::widget::{
 };
 use omnigear_ui::{Align, Element, Glyph, Length, Size, Space, TextRole};
 
-use crate::devices::{DeviceFailure, DeviceView, FailedAction, FailureReason, SaveFailure};
+use crate::devices::{
+    DeviceFailure, DeviceView, FailedAction, FailureReason, SaveFailure, VendorApp,
+};
 use crate::gallery::{self, Gallery, GalleryMsg};
 use crate::low_battery::LowBatteryWatch;
 use crate::mouse_page;
@@ -105,8 +107,8 @@ pub struct Model {
     /// Whether the device worker is still looking for the devices at start;
     /// the page shows that instead of "no devices".
     pub searching: bool,
-    /// Whether G HUB runs and may overwrite the settings.
-    pub g_hub_running: bool,
+    /// Running vendor apps that may overwrite settings or OLED output.
+    pub running_vendor_apps: Vec<VendorApp>,
     /// Devices whose X and Y sensitivity the user chose to set separately.
     pub separate_xy: Vec<DeviceKey>,
     /// X and Y sensitivity asked of a device that the device worker has not
@@ -214,8 +216,8 @@ pub enum Msg {
     SaveFailed(SaveFailure),
     /// The device worker thread could not start.
     DeviceWorkerFailed(std::io::ErrorKind),
-    /// G HUB started (`true`) or stopped (`false`).
-    GHubRunning(bool),
+    /// Running vendor apps changed.
+    VendorAppsRunning(Vec<VendorApp>),
     /// The user clicked the taskbar widget of this device: show its page.
     OpenDevice(DeviceKey),
     /// The user asked for the window (tray icon or its menu).
@@ -344,8 +346,8 @@ pub fn update(model: &mut Model, msg: Msg) -> Effect {
             model.device_problem = Some(DeviceProblem::WorkerNotStarted(kind));
             Effect::None
         }
-        Msg::GHubRunning(running) => {
-            model.g_hub_running = running;
+        Msg::VendorAppsRunning(apps) => {
+            model.running_vendor_apps = apps;
             Effect::None
         }
         Msg::OpenDevice(device) => open_device(model, device),
@@ -730,8 +732,23 @@ fn shell(model: &Model, sections: Vec<Element<Msg>>) -> Element<Msg> {
 fn main_page(model: &Model) -> Element<Msg> {
     let strings = model.strings();
     let mut sections = Vec::new();
-    if model.g_hub_running {
-        sections.push(Banner::warning(strings.g_hub_running).into());
+    let selected = model.device_views.get(model.selected_device);
+    for &app in &model.running_vendor_apps {
+        let show = match app {
+            VendorApp::LogitechGHub => {
+                selected.is_none_or(|view| view.info.vendor_id == app.vendor_id())
+            }
+            VendorApp::SteelSeriesGg => selected.is_some_and(|view| {
+                view.info.vendor_id == app.vendor_id() && view.info.kind == DeviceKind::Keyboard
+            }),
+        };
+        if show {
+            let text = match app {
+                VendorApp::LogitechGHub => strings.g_hub_running,
+                VendorApp::SteelSeriesGg => strings.steelseries_gg_running,
+            };
+            sections.push(Banner::warning(text).into());
+        }
     }
     if let Some(problem) = model.device_problem {
         sections.push(
@@ -1299,10 +1316,13 @@ mod tests {
             reason: FailureReason::TimedOut,
         };
 
-        update(&mut model, Msg::GHubRunning(true));
+        update(
+            &mut model,
+            Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]),
+        );
         update(&mut model, Msg::ApplyFailed(failure));
 
-        assert!(model.g_hub_running);
+        assert_eq!(model.running_vendor_apps, [VendorApp::LogitechGHub]);
         assert_eq!(model.device_problem, Some(DeviceProblem::Failed(failure)));
     }
 
@@ -1457,12 +1477,72 @@ mod tests {
     }
 
     #[test]
+    fn vendor_app_banner_shows_only_on_matching_vendor_device() {
+        let logitech = mouse(Some(omnigear_core::Connection::Wired));
+        let steelseries = DeviceView {
+            key: DeviceKey::new(0x1038, 0x1610),
+            info: DeviceInfo {
+                vendor_id: 0x1038,
+                product_id: 0x1610,
+                name: "Apex Pro".to_owned(),
+                kind: DeviceKind::Keyboard,
+            },
+            connection: Some(omnigear_core::Connection::Wired),
+            last_connection: omnigear_core::Connection::Wired,
+            capabilities: omnigear_core::Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: Some(omnigear_core::OledSpec {
+                    width: 128,
+                    height: 40,
+                }),
+            },
+            supported: Vec::new(),
+            settings: Vec::new(),
+            battery: None,
+        };
+        let mut model = Model::default();
+        update(&mut model, Msg::DevicesChanged(vec![logitech, steelseries]));
+        update(
+            &mut model,
+            Msg::VendorAppsRunning(vec![crate::devices::VendorApp::SteelSeriesGg]),
+        );
+
+        let mouse_texts = texts(&model);
+        update(&mut model, Msg::SelectDevice(1));
+        let keyboard_texts = texts(&model);
+        let gg_warning = model.strings().steelseries_gg_running.to_owned();
+
+        assert!(!mouse_texts.contains(&gg_warning), "{mouse_texts:?}");
+        assert!(keyboard_texts.contains(&gg_warning), "{keyboard_texts:?}");
+    }
+
+    #[test]
+    fn view_hides_steelseries_gg_warning_when_no_device_is_connected() {
+        let mut model = Model::default();
+        update(
+            &mut model,
+            Msg::VendorAppsRunning(vec![VendorApp::SteelSeriesGg]),
+        );
+        let gg_warning = model.strings().steelseries_gg_running.to_owned();
+        let shown = texts(&model);
+
+        assert!(!shown.contains(&gg_warning), "{shown:?}");
+    }
+
+    #[test]
     fn view_shows_ghub_warning_when_running() {
         let mut model = model_with(mouse(Some(omnigear_core::Connection::Wired)));
         let warning = model.strings().g_hub_running.to_owned();
         let before = texts(&model);
 
-        update(&mut model, Msg::GHubRunning(true));
+        update(
+            &mut model,
+            Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]),
+        );
 
         assert!(!before.contains(&warning), "{before:?}");
         assert!(texts(&model).contains(&warning));
