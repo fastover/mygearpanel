@@ -576,8 +576,9 @@ Notes:
   receiver OmniGear reads the pairing information of slots 1 to 6. This
   is our choice, not a documented limit: the Superlight 2 receiver has two
   slots [S10]. A slot without a pairing (error `0x09`) is skipped; a
-  paired slot whose mouse answers "unknown device" (asleep, off, on the
-  cable) is left out. Every device with 0x2202 and 0x8061 becomes a mouse.
+  paired slot whose mouse is not reachable (asleep, off, on the cable)
+  becomes a waiting device (see "Mouse asleep at discovery"). Every device
+  with 0x2202 and 0x8061 becomes a mouse.
 - **Naming a mouse.** The model comes from the mouse, never from the
   receiver: the model row is found by the mouse's own product ID (its USB
   PID on a cable, the wireless PID from the pairing information behind a
@@ -593,6 +594,13 @@ Notes:
 - **Discovery cost.** Every Logitech interface with an `FF00` usage
   `0x0002` collection that does not answer the ping costs one request
   timeout (1 s) during discovery.
+- **Mouse asleep at discovery.** A paired mouse whose connect fails with
+  the HID++ 1.0 error `0x08` "unknown device" (asleep, off, on the cable)
+  is returned as a waiting device: it keeps the receiver open, sends
+  nothing, and the receiver's 0x41 link-up report ("Receiver: device
+  connection notification") tells the caller to connect again. It is
+  the handle of the failed connect with the reports read meanwhile, so a
+  link-up during the connect is not lost.
 - **Cable before receiver.** When the same known model is found on both,
   it is listed once, on the cable (devices are compared by vendor and
   product ID). An unknown model has different product IDs on the two

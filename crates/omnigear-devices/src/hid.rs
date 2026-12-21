@@ -6,7 +6,7 @@ use omnigear_win::{HidInterfaceTransport, hid_devices};
 
 /// Returns the Logitech HID++ mice behind every Logitech interface, except
 /// those `skip` names (vendor and product ID); `note` gets a line for
-/// every probe request that timed out.
+/// every probe step that failed.
 ///
 /// Every interface with a HID++ long collection is asked, known model or
 /// not; [`find_mice_noting`] tells a receiver from a cable and keeps only mice

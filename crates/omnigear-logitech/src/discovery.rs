@@ -12,7 +12,7 @@ use crate::driver::{FEATURE_ROOT_INDEX, LogitechMouse, exchange, exchange_report
 use crate::models::model_for;
 use crate::protocol::{
     PingReply, Request, decode_pairing_information, decode_ping, encode_pairing_information,
-    encode_ping, is_register_reply_to,
+    encode_ping, is_busy, is_register_reply_to,
 };
 
 /// Device index of a receiver itself, or of a device on a cable.
@@ -38,8 +38,10 @@ const PING_ECHO: u8 = 0x5A;
 /// on a cable, the wireless one from the receiver's pairing information
 /// behind a receiver.
 ///
-/// An empty slot, a device that does not answer, is asleep or lacks a
-/// feature the driver needs is left out: finding nothing is not an error.
+/// A paired mouse that is asleep behind a receiver is returned as a
+/// [waiting](LogitechMouse::waiting) mouse that keeps a receiver handle.
+/// An empty slot, a device that does not answer or lacks a feature the
+/// driver needs is left out: finding nothing is not an error.
 #[must_use]
 pub fn find_mice<T: Transport>(
     product_id: u16,
@@ -67,11 +69,14 @@ pub fn find_mice_except<T: Transport>(
 }
 
 /// Finds the mice reachable through one HID interface, like
-/// [`find_mice_except`], and calls `note` with one line for every request
-/// that cost a timeout (the ping, a pairing read or a connect).
+/// [`find_mice_except`], and calls `note` with one line for every step that
+/// failed (an open, the ping, a pairing read or a connect): it timed out,
+/// the transport broke or the mouse was busy.
 ///
-/// A timeout makes discovery slow (logitech.md, "Discovery cost"), so a
-/// caller can log where it came from.
+/// A device may be left out because of such a failure, so a caller can look
+/// again later; a timeout also makes discovery slow (logitech.md,
+/// "Discovery cost"). An empty slot, a sleeping mouse and a device that is
+/// no supported mouse are no failures.
 #[must_use]
 pub fn find_mice_noting<T: Transport>(
     product_id: u16,
@@ -85,41 +90,55 @@ pub fn find_mice_noting<T: Transport>(
     if skip(cable_model.product_id()) {
         return Vec::new();
     }
-    let Ok(mut probe) = open() else {
-        return Vec::new();
+    let mut failed = |what: &str, error: &Error| {
+        let how = match error {
+            Error::Timeout => "timed out".to_owned(),
+            error if is_busy(error) || matches!(error, Error::Transport { .. }) => {
+                format!("failed: {error}")
+            }
+            _ => return,
+        };
+        note(format!("probe of {product_id:04X}: {what} {how}"));
     };
-    let mut timed_out = |what: &str, error: Option<&Error>| {
-        if matches!(error, Some(Error::Timeout)) {
-            note(format!("probe of {product_id:04X}: {what} timed out"));
+    let mut probe = match open() {
+        Ok(probe) => probe,
+        Err(error) => {
+            failed("open", &error);
+            return Vec::new();
         }
     };
     match ping(&mut probe, RECEIVER_OR_CABLE) {
         Ok(PingReply::Hidpp20 { .. }) => {
-            let mouse =
-                LogitechMouse::connect(probe, RECEIVER_OR_CABLE, &cable_model, Connection::Wired);
-            timed_out("connect on the cable", mouse.as_ref().err());
-            mouse.into_iter().collect()
+            LogitechMouse::connect(probe, RECEIVER_OR_CABLE, &cable_model, Connection::Wired)
+                .inspect_err(|error| failed("connect on the cable", error))
+                .into_iter()
+                .collect()
         }
         Ok(PingReply::Hidpp10) => RECEIVER_SLOTS
             .filter_map(|slot| {
-                let pairing = paired_wireless_pid(&mut probe, slot);
-                timed_out(
-                    &format!("pairing read of slot {slot}"),
-                    pairing.as_ref().err(),
-                );
-                let wireless_pid = pairing.ok().flatten()?;
+                let wireless_pid = paired_wireless_pid(&mut probe, slot)
+                    .inspect_err(|error| failed(&format!("pairing read of slot {slot}"), error))
+                    .ok()
+                    .flatten()?;
                 let model = model_for(wireless_pid, Connection::Wireless);
                 if skip(model.product_id()) {
                     return None;
                 }
-                let transport = open().ok()?;
-                let mouse = LogitechMouse::connect(transport, slot, &model, Connection::Wireless);
-                timed_out(&format!("connect of slot {slot}"), mouse.as_ref().err());
-                mouse.ok()
+                open()
+                    .and_then(|transport| {
+                        LogitechMouse::connect_or_wait(
+                            transport,
+                            slot,
+                            &model,
+                            Connection::Wireless,
+                        )
+                    })
+                    .inspect_err(|error| failed(&format!("connect of slot {slot}"), error))
+                    .ok()
             })
             .collect(),
         Err(error) => {
-            timed_out("ping", Some(&error));
+            failed("ping", &error);
             Vec::new()
         }
     }

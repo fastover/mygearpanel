@@ -1009,7 +1009,7 @@ fn find_mice_on_cable_connects_device_index_ff() {
 }
 
 #[test]
-fn find_mice_on_receiver_with_sleeping_mouse_is_empty() {
+fn find_mice_on_receiver_with_sleeping_mouse_is_a_waiting_device() {
     let transport = ScriptedTransport::default();
     transport.push_short(&RECEIVER_PING_ERROR);
     transport.push(&PAIRING_SLOT_1);
@@ -1018,10 +1018,86 @@ fn find_mice_on_receiver_with_sleeping_mouse_is_empty() {
 
     let mice = find_mice(RECEIVER_PID, opener(&transport));
 
-    assert!(mice.is_empty());
+    assert_eq!(mice.len(), 1);
+    assert!(mice[0].is_waiting());
+    assert_eq!(mice[0].info().product_id, 0x40A9);
+    assert_eq!(mice[0].connection(), Connection::Wireless);
     // Ping, one pairing read of slot 1 and its connect attempt, two
     // pairing reads of each other slot.
     assert_eq!(transport.written_count(), 13);
+}
+
+#[test]
+fn find_mice_on_receiver_with_failing_connect_is_empty() {
+    let transport = ScriptedTransport::default();
+    transport.push_short(&RECEIVER_PING_ERROR);
+    transport.push(&PAIRING_SLOT_1);
+    // Built here: HID++ 2.0 error reply (0xFF) INVALID_ARGUMENT to the
+    // getFeature that starts a connect.
+    transport.push(&[0x11, 0x01, 0xff, 0x00, 0x0a, 0x02]);
+    push_empty_slots(&transport, 2);
+
+    let mice = find_mice(RECEIVER_PID, opener(&transport));
+
+    assert!(mice.is_empty());
+}
+
+#[test]
+fn find_mice_on_receiver_with_unanswering_mouse_is_empty() {
+    let transport = ScriptedTransport::default();
+    transport.push_short(&RECEIVER_PING_ERROR);
+    transport.push(&PAIRING_SLOT_1);
+    push_empty_slots(&transport, 2);
+
+    let mice = find_mice(RECEIVER_PID, opener(&transport));
+
+    assert!(mice.is_empty());
+}
+
+// A waiting mouse on slot 1, made by discovery.
+fn waiting_mouse() -> (LogitechMouse<ScriptedTransport>, ScriptedTransport) {
+    let transport = ScriptedTransport::default();
+    let mouse = LogitechMouse::waiting(
+        transport.clone(),
+        RECEIVER_SLOT,
+        &MODELS[0],
+        Connection::Wireless,
+    );
+    (mouse, transport)
+}
+
+#[test]
+fn a_connected_mouse_is_not_waiting() {
+    let (mouse, _) = connect_receiver().unwrap();
+
+    assert!(!mouse.is_waiting());
+}
+
+#[test]
+fn a_waiting_mouse_has_nothing_to_set_and_nothing_to_read() {
+    let (mut mouse, transport) = waiting_mouse();
+
+    assert!(mouse.is_waiting());
+    assert_eq!(mouse.info().product_id, 0x40A9);
+    assert_eq!(mouse.wait_handles(), vec![WaitHandle(7), WaitHandle(9)]);
+    assert_eq!(mouse.supported_settings(), []);
+    assert!(matches!(
+        mouse.apply(Setting::Dpi(Dpi::new(800).unwrap())),
+        Err(Error::UnsupportedSetting(SettingKind::Dpi))
+    ));
+    assert!(matches!(mouse.battery(), Ok(None)));
+    assert_eq!(transport.written_count(), 0);
+}
+
+#[test]
+fn a_waiting_mouse_reports_connected_on_link_up() {
+    let (mut mouse, transport) = waiting_mouse();
+    // capture: docs/protocols/captures/logitech-pro-x-superlight-2.md, Connection notifications, mouse switched on
+    transport.push_short(&[0x10, 0x01, 0x41, 0x11, 0xa2, 0xa9, 0x40]);
+
+    let event = mouse.poll_event(POLL_TIMEOUT).unwrap();
+
+    assert_eq!(event, Some(DeviceEvent::Connected));
 }
 
 #[test]
@@ -1165,8 +1241,191 @@ fn find_mice_noting_is_silent_without_timeouts() {
         },
     );
 
-    assert!(mice.is_empty());
+    assert_eq!(mice.len(), 1);
     assert_eq!(notes, Vec::<String>::new());
+}
+
+/// The input queues of the handles open to one receiver, by handle.
+type Queues = Rc<RefCell<Vec<VecDeque<Vec<u8>>>>>;
+
+/// One handle to a receiver whose slot 1 holds a mouse that wakes while it
+/// is being connected.
+///
+/// Unlike [`ScriptedTransport`], every handle has its own queue, like a
+/// Windows HID handle: it only sees reports sent after it was opened.
+struct WakingReceiver {
+    queues: Queues,
+    handle: usize,
+}
+
+impl WakingReceiver {
+    fn open(queues: &Queues) -> Self {
+        let handle = queues.borrow().len();
+        queues.borrow_mut().push(VecDeque::new());
+        Self {
+            queues: Rc::clone(queues),
+            handle,
+        }
+    }
+}
+
+impl Transport for WakingReceiver {
+    fn write(&mut self, report: &[u8]) -> Result<()> {
+        let mut queues = self.queues.borrow_mut();
+        let reply = match report {
+            [_, 0xff, 0x00, ..] => RECEIVER_PING_ERROR.to_vec(),
+            [_, 0xff, 0x83, 0xb5, 0x20, ..] => long(&PAIRING_SLOT_1),
+            [_, 0xff, ..] => PAIRING_EMPTY.to_vec(),
+            _ => SLOT_ASLEEP.to_vec(),
+        };
+        queues[self.handle].push_back(reply);
+        if report[1] == RECEIVER_SLOT {
+            for queue in queues.iter_mut() {
+                // capture: docs/protocols/captures/logitech-pro-x-superlight-2.md, Connection notifications, mouse switched on
+                queue.push_back(vec![0x10, 0x01, 0x41, 0x11, 0xa2, 0xa9, 0x40]);
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize> {
+        let report = self.queues.borrow_mut()[self.handle]
+            .pop_front()
+            .ok_or(Error::Timeout)?;
+        buf[..report.len()].copy_from_slice(&report);
+        Ok(report.len())
+    }
+}
+
+#[test]
+fn find_mice_link_up_before_the_connect_error_is_reported_by_the_waiting_mouse() {
+    let transport = ScriptedTransport::default();
+    transport.push_short(&RECEIVER_PING_ERROR);
+    transport.push(&PAIRING_SLOT_1);
+    // capture: docs/protocols/captures/logitech-pro-x-superlight-2.md, Connection notifications, mouse switched on
+    transport.push_short(&[0x10, 0x01, 0x41, 0x11, 0xa2, 0xa9, 0x40]);
+    transport.push_short(&SLOT_ASLEEP);
+    push_empty_slots(&transport, 2);
+
+    let mut mice = find_mice(RECEIVER_PID, opener(&transport));
+
+    assert_eq!(mice.len(), 1);
+    assert!(mice[0].is_waiting());
+    let event = mice[0].poll_event(Duration::ZERO).unwrap();
+    assert_eq!(event, Some(DeviceEvent::Connected));
+}
+
+#[test]
+fn find_mice_link_up_during_the_failing_connect_is_reported_by_the_waiting_mouse() {
+    let queues = Queues::default();
+
+    let mut mice = find_mice(RECEIVER_PID, || Ok(WakingReceiver::open(&queues)));
+
+    assert_eq!(mice.len(), 1);
+    assert!(mice[0].is_waiting());
+    let event = mice[0].poll_event(Duration::ZERO).unwrap();
+    assert_eq!(event, Some(DeviceEvent::Connected));
+}
+
+// Opens the script again, except for the open calls (counted from 1) in
+// `failing`.
+fn failing_opener(
+    transport: &ScriptedTransport,
+    failing: &'static [usize],
+) -> impl FnMut() -> Result<ScriptedTransport> {
+    let transport = transport.clone();
+    let mut calls = 0;
+    move || {
+        calls += 1;
+        if failing.contains(&calls) {
+            return Err(Error::Transport {
+                message: "cannot open".to_owned(),
+            });
+        }
+        Ok(transport.clone())
+    }
+}
+
+// Runs discovery and returns the mice found and the notes.
+fn find_with_notes(
+    product_id: u16,
+    open: impl FnMut() -> Result<ScriptedTransport>,
+) -> (Vec<LogitechMouse<ScriptedTransport>>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mice = find_mice_noting(product_id, open, |_| false, |note| notes.push(note));
+    (mice, notes)
+}
+
+#[test]
+fn find_mice_opens_a_paired_slot_once_awake_or_asleep() {
+    let awake = ScriptedTransport::default();
+    awake.push_short(&RECEIVER_PING_ERROR);
+    awake.push(&PAIRING_SLOT_1);
+    let pages = DPI_LIST_PAGES.each_ref().map(|page| &page[..]);
+    push_connect(&awake, RECEIVER_SLOT, 0x02, &pages, &RATE_LIST_RECEIVER);
+    push_empty_slots(&awake, 2);
+    let asleep = ScriptedTransport::default();
+    asleep.push_short(&RECEIVER_PING_ERROR);
+    asleep.push(&PAIRING_SLOT_1);
+    asleep.push_short(&SLOT_ASLEEP);
+    push_empty_slots(&asleep, 2);
+
+    // The first open is the probe, the second the mouse; a third would fail.
+    let (awake_mice, awake_notes) = find_with_notes(RECEIVER_PID, failing_opener(&awake, &[3]));
+    let (asleep_mice, asleep_notes) = find_with_notes(RECEIVER_PID, failing_opener(&asleep, &[3]));
+
+    assert_eq!(awake_mice.len(), 1);
+    assert!(!awake_mice[0].is_waiting());
+    assert_eq!(asleep_mice.len(), 1);
+    assert!(asleep_mice[0].is_waiting());
+    assert_eq!(awake_notes, Vec::<String>::new());
+    assert_eq!(asleep_notes, Vec::<String>::new());
+}
+
+#[test]
+fn find_mice_noting_names_failed_opens() {
+    let unopened = ScriptedTransport::default();
+    let asleep = ScriptedTransport::default();
+    asleep.push_short(&RECEIVER_PING_ERROR);
+    asleep.push(&PAIRING_SLOT_1);
+    asleep.push_short(&SLOT_ASLEEP);
+    push_empty_slots(&asleep, 2);
+
+    let (no_mice, cable_notes) = find_with_notes(CABLE_PID, failing_opener(&unopened, &[1]));
+    let (none_waiting, slot_notes) = find_with_notes(RECEIVER_PID, failing_opener(&asleep, &[2]));
+
+    assert!(no_mice.is_empty() && none_waiting.is_empty());
+    assert_eq!(
+        cable_notes,
+        ["probe of C09B: open failed: transport error: cannot open"]
+    );
+    assert_eq!(
+        slot_notes,
+        ["probe of C54D: connect of slot 1 failed: transport error: cannot open"]
+    );
+}
+
+#[test]
+fn find_mice_noting_names_a_busy_mouse_but_no_missing_feature() {
+    let busy = ScriptedTransport::default();
+    busy.push(&CABLE_PING);
+    // Built here: HID++ 2.0 error reply (0xFF) BUSY to the first getFeature.
+    busy.push(&[0x11, 0xff, 0xff, 0x00, 0x0a, 0x08]);
+    let keyboard = ScriptedTransport::default();
+    keyboard.push(&CABLE_PING);
+    // Built here: getFeature 0x2202 answered with index 0, "not there".
+    keyboard.push(&[0x11, 0xff, 0x00, 0x0a, 0x00]);
+
+    let (_, busy_notes) = find_with_notes(CABLE_PID, opener(&busy));
+    let (_, keyboard_notes) = find_with_notes(CABLE_PID, opener(&keyboard));
+
+    assert_eq!(
+        busy_notes,
+        [
+            "probe of C09B: connect on the cable failed: protocol error: feature 0x00 function 0 failed: BUSY (0x08)"
+        ]
+    );
+    assert_eq!(keyboard_notes, Vec::<String>::new());
 }
 
 #[test]

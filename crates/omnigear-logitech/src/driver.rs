@@ -101,31 +101,32 @@ pub struct LogitechMouse<T: Transport> {
     link_up: bool,
     /// When the last [`DeviceEvent::Connected`] was reported.
     last_connected: Option<Instant>,
+    /// The mouse is paired but asleep: see [`LogitechMouse::waiting`].
+    waiting: bool,
 }
 
 impl<T: Transport> LogitechMouse<T> {
-    /// Connects to the mouse and reads what it can do.
+    /// Keeps the receiver open for a mouse that is paired but asleep.
     ///
-    /// `device_index` is the receiver slot (1 and up) or `0xFF` on a cable.
-    /// Looks up the feature indexes, switches the mouse to host mode if it
-    /// uses its onboard profiles, reads the DPI range, the report rates of
-    /// this connection and whether lift-off can be set. `model` gives the
-    /// IDs and the name; a mouse that is not a [`MODELS`] row is named by
-    /// itself (0x0005) when it can be read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Disconnected`] if the mouse is asleep or out of
-    /// range, [`Error::Timeout`] if it does not answer, and
-    /// [`Error::Protocol`] if it lacks a required feature or answers in a
-    /// way the protocol does not allow.
-    pub fn connect(
+    /// Nothing is sent. The mouse has no features, capabilities or
+    /// settings, and [`Device::is_waiting`] is true; the link-up report the
+    /// receiver sends when the mouse wakes is its
+    /// [`DeviceEvent::Connected`], the caller's cue to connect again.
+    /// `model` gives the IDs and the name, like for
+    /// [`LogitechMouse::connect`].
+    #[must_use]
+    pub fn waiting(transport: T, device_index: u8, model: &Model, connection: Connection) -> Self {
+        Self::new(transport, device_index, model, connection, false)
+    }
+
+    fn new(
         transport: T,
         device_index: u8,
         model: &Model,
         connection: Connection,
-    ) -> Result<Self> {
-        let mut mouse = Self {
+        connected: bool,
+    ) -> Self {
+        Self {
             transport,
             device_index,
             connection,
@@ -147,20 +148,79 @@ impl<T: Transport> LogitechMouse<T> {
             notifications: VecDeque::new(),
             notes: VecDeque::new(),
             // A successful connect proves the link is up.
-            link_up: true,
+            link_up: connected,
             last_connected: None,
-        };
-        mouse.features = mouse.look_up_features()?;
-        mouse.ensure_host_mode()?;
-        mouse.read_capabilities()?;
+            waiting: !connected,
+        }
+    }
+
+    /// Connects to the mouse and reads what it can do.
+    ///
+    /// `device_index` is the receiver slot (1 and up) or `0xFF` on a cable.
+    /// Looks up the feature indexes, switches the mouse to host mode if it
+    /// uses its onboard profiles, reads the DPI range, the report rates of
+    /// this connection and whether lift-off can be set. `model` gives the
+    /// IDs and the name; a mouse that is not a [`MODELS`] row is named by
+    /// itself (0x0005) when it can be read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Disconnected`] if the mouse is asleep or out of
+    /// range, [`Error::Timeout`] if it does not answer, and
+    /// [`Error::Protocol`] if it lacks a required feature or answers in a
+    /// way the protocol does not allow.
+    pub fn connect(
+        transport: T,
+        device_index: u8,
+        model: &Model,
+        connection: Connection,
+    ) -> Result<Self> {
+        let mut mouse = Self::new(transport, device_index, model, connection, true);
+        mouse.set_up(model)?;
+        Ok(mouse)
+    }
+
+    /// Connects like [`LogitechMouse::connect`], but a mouse that is asleep
+    /// or out of range is returned as [`LogitechMouse::waiting`].
+    ///
+    /// The waiting mouse keeps the reports seen during the connect, so a
+    /// link-up that came meanwhile still wakes the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`LogitechMouse::connect`] except
+    /// [`Error::Disconnected`].
+    pub fn connect_or_wait(
+        transport: T,
+        device_index: u8,
+        model: &Model,
+        connection: Connection,
+    ) -> Result<Self> {
+        let mut mouse = Self::new(transport, device_index, model, connection, true);
+        match mouse.set_up(model) {
+            Ok(()) => Ok(mouse),
+            Err(Error::Disconnected) => Ok(Self {
+                notifications: mouse.notifications,
+                notes: mouse.notes,
+                ..Self::waiting(mouse.transport, device_index, model, connection)
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads everything the driver needs from the mouse.
+    fn set_up(&mut self, model: &Model) -> Result<()> {
+        self.features = self.look_up_features()?;
+        self.ensure_host_mode()?;
+        self.read_capabilities()?;
         if !MODELS.contains(model) {
             // A name that cannot be read keeps the generic one: the mouse
             // works without it.
-            if let Ok(Some(name)) = mouse.read_name() {
-                mouse.info.name = name;
+            if let Ok(Some(name)) = self.read_name() {
+                self.info.name = name;
             }
         }
-        Ok(mouse)
+        Ok(())
     }
 
     /// Looks up the feature indexes; the DPI and rate features are required.
@@ -424,6 +484,10 @@ impl<T: Transport> Device for LogitechMouse<T> {
 
     fn wait_handles(&self) -> Vec<WaitHandle> {
         self.transport.wait_handles()
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.waiting
     }
 
     fn supported_settings(&self) -> &[SettingKind] {
