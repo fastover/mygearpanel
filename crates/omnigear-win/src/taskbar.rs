@@ -139,8 +139,6 @@ pub(crate) struct TaskbarWidgets {
     requested: Vec<Wanted>,
     /// Theme the widgets are drawn with.
     theme: Theme,
-    /// Draws every widget; made for the first one and again for a new theme.
-    painter: Option<LayeredPainter>,
     /// The widget windows, by id.
     windows: BTreeMap<WidgetId, WidgetWindow>,
     /// Ids of the widgets that were last placed, whether they fit or not.
@@ -163,7 +161,6 @@ impl TaskbarWidgets {
             bar: None,
             requested: Vec::new(),
             theme: theme.clone(),
-            painter: None,
             windows: BTreeMap::new(),
             measured: Vec::new(),
             fitted: Vec::new(),
@@ -179,7 +176,6 @@ impl TaskbarWidgets {
     ) -> Vec<WidgetId> {
         if *theme != self.theme {
             theme.clone_into(&mut self.theme);
-            self.painter = None;
             for window in self.windows.values_mut() {
                 window.painted = false;
             }
@@ -316,14 +312,20 @@ impl TaskbarWidgets {
     /// Paints the windows whose content changed, shows the placed ones and
     /// hides the rest.
     fn show(&mut self) {
-        if self.painter.is_none() && !self.windows.is_empty() {
-            self.painter = LayeredPainter::new(&self.theme).ok();
-        }
+        // The painter lives only while it paints: kept, it wakes the app now
+        // and then.
+        let needs_painter = self
+            .windows
+            .values()
+            .any(|window| window.place.is_some() && !window.painted);
+        let mut painter = needs_painter
+            .then(|| LayeredPainter::new(&self.theme).ok())
+            .flatten();
         for window in self.windows.values_mut() {
-            window.show(self.painter.as_mut(), &self.theme);
+            window.show(painter.as_mut(), &self.theme);
         }
         // A widget that could not be painted is hidden: it counts as not
-        // fitting, so the tray icon shows, and the next tick tries again.
+        // fitting, so the tray icon shows, and the next placing tries again.
         self.fitted = self
             .requested
             .iter()
@@ -331,6 +333,14 @@ impl TaskbarWidgets {
             .filter(|id| self.windows.get(id).is_some_and(|window| window.visible))
             .collect();
     }
+}
+
+/// Whether moving a painted widget from `before` to `after` needs new
+/// pixels: only a new size or DPI does, because a layered window keeps its
+/// content when it moves.
+fn needs_paint(before: Option<RECT>, after: RECT, dpi_before: u32, dpi_after: u32) -> bool {
+    let size = |rect: RECT| (rect.right - rect.left, rect.bottom - rect.top);
+    dpi_before != dpi_after || before.is_none_or(|before| size(before) != size(after))
 }
 
 /// One widget window and what it draws.
@@ -422,9 +432,10 @@ impl WidgetWindow {
         if rect == self.place && dpi == self.dpi {
             return;
         }
+        if rect.is_none_or(|rect| needs_paint(self.place, rect, self.dpi, dpi)) {
+            self.painted = false;
+        }
         self.dpi = dpi;
-        // The size follows the DPI, so the content is painted again.
-        self.painted = false;
         self.place = rect.filter(|rect| {
             // SAFETY: `hwnd` is our window.
             unsafe {
@@ -894,6 +905,16 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn needs_paint_only_for_a_new_size_or_dpi() {
+        let before = rect(100, 8, 172, 40);
+
+        assert!(!needs_paint(Some(before), rect(60, 8, 132, 40), 96, 96));
+        assert!(needs_paint(Some(before), rect(100, 8, 208, 56), 96, 144));
+        assert!(needs_paint(Some(before), rect(100, 8, 172, 40), 96, 120));
+        assert!(needs_paint(None, before, 96, 96));
     }
 
     /// A 1920 × 48 taskbar at the bottom of a 1080 px high monitor, with

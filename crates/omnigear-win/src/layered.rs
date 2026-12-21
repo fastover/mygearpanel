@@ -7,13 +7,14 @@
 use std::ffi::c_void;
 
 use omnigear_ui::{Canvas, Point, Rect, Size, Theme};
-use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory,
+    ID2D1DCRenderTarget, ID2D1Factory,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -31,25 +32,40 @@ use crate::window::size_of_u32;
 /// Everything needed to paint one layered window with Direct2D.
 pub(crate) struct LayeredPainter {
     factory: ID2D1Factory,
-    /// Made at the first paint and again after the device was lost.
-    target: Option<ID2D1DCRenderTarget>,
+    target: ID2D1DCRenderTarget,
     strokes: StrokeStyles,
     text: TextSystem,
 }
 
 impl LayeredPainter {
-    /// Creates the factories; the render target is made at the first paint.
+    /// Creates the factories and the render target.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Windows`] if Direct2D or DirectWrite cannot start.
     pub(crate) fn new(theme: &Theme) -> Result<Self, Error> {
         // SAFETY: plain factory creation without options.
-        let factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let text = TextSystem::new(&theme.fonts)?;
+        let properties = D2D1_RENDER_TARGET_PROPERTIES {
+            // The graphics driver keeps its own threads awake, so the badge
+            // is drawn by the CPU.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `properties` outlives the call.
+        let target = unsafe { factory.CreateDCRenderTarget(&raw const properties)? };
+        // ClearType needs an opaque background, which this window has not.
+        // SAFETY: plain setter on our render target.
+        unsafe { target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
         Ok(Self {
             factory,
-            target: None,
+            target,
             strokes: StrokeStyles::default(),
             text,
         })
@@ -71,15 +87,7 @@ impl LayeredPainter {
         draw: impl Fn(&mut dyn Canvas, Rect),
     ) -> Result<(), Error> {
         let bitmap = MemoryBitmap::new(size)?;
-        if let Err(err) = self.render(&bitmap, dpi, &draw) {
-            self.target = None;
-            let lost = matches!(&err, Error::Windows(err) if err.code() == D2DERR_RECREATE_TARGET);
-            if !lost {
-                return Err(err);
-            }
-            // The graphics device was lost: a new target is made once.
-            self.render(&bitmap, dpi, &draw)?;
-        }
+        self.render(&bitmap, dpi, &draw)?;
         let blend = BLENDFUNCTION {
             SourceConstantAlpha: 255,
             AlphaFormat: u8::try_from(AC_SRC_ALPHA).unwrap_or(1),
@@ -109,7 +117,7 @@ impl LayeredPainter {
         dpi: u32,
         draw: &impl Fn(&mut dyn Canvas, Rect),
     ) -> Result<(), Error> {
-        let target = self.target()?;
+        let target = &self.target;
         let whole = RECT {
             right: bitmap.size.cx,
             bottom: bitmap.size.cy,
@@ -127,31 +135,11 @@ impl LayeredPainter {
         unsafe { target.BeginDraw() };
         // SAFETY: no color means transparent.
         unsafe { target.Clear(None) };
-        let canvas = D2dCanvas::new(&target, &self.factory, &mut self.strokes, &mut self.text)
+        let canvas = D2dCanvas::new(target, &self.factory, &mut self.strokes, &mut self.text)
             .map(|mut canvas| draw(&mut canvas, Rect::from_origin_size(Point::default(), size)));
         // SAFETY: pairs with BeginDraw above; no tags wanted.
         unsafe { target.EndDraw(None, None)? };
         canvas
-    }
-
-    fn target(&mut self) -> windows::core::Result<ID2D1DCRenderTarget> {
-        if let Some(target) = &self.target {
-            return Ok(target.clone());
-        }
-        let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            ..Default::default()
-        };
-        // SAFETY: `properties` outlives the call.
-        let target = unsafe { self.factory.CreateDCRenderTarget(&raw const properties)? };
-        // ClearType needs an opaque background, which this window has not.
-        // SAFETY: plain setter on our render target.
-        unsafe { target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
-        self.target = Some(target.clone());
-        Ok(target)
     }
 }
 
