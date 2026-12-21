@@ -21,6 +21,7 @@
 //!   over all collections of one interface (`HidInterfaceTransport`),
 //! - tells whether a program runs (`is_process_running`, `any_process_running`)
 //!   and holds one open until it exits (`ProcessWatch`),
+//! - tells when a HID device of one vendor arrives (`DeviceArrivals`),
 //! - sleeps until a HID report arrives or another thread sets a
 //!   `WakeEvent` (`wait_for_any`),
 //! - keeps one copy of the app running (`SingleInstance`) and brings the
@@ -39,6 +40,8 @@
     expect(unsafe_code, reason = "this crate wraps the Windows API")
 )]
 
+#[cfg(windows)]
+mod arrivals;
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
@@ -74,6 +77,8 @@ mod wake;
 #[cfg(windows)]
 mod window;
 
+#[cfg(windows)]
+pub use arrivals::DeviceArrivals;
 #[cfg(windows)]
 pub use autostart::{register_autostart, unregister_autostart};
 #[cfg(windows)]
