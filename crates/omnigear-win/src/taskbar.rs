@@ -690,15 +690,21 @@ fn measure(bar: HWND, ids: &[WidgetId]) -> Option<Measured> {
 /// (re)created.
 ///
 /// Needs no widgets, so the window procedure can ask it while the state is
-/// borrowed. The id is looked up once: the same name gives the same id.
+/// borrowed.
 pub(crate) fn is_taskbar_created(msg: u32) -> bool {
-    static ID: OnceLock<u32> = OnceLock::new();
-    let id = *ID.get_or_init(|| {
-        // SAFETY: the name is a static wide string.
-        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
-    });
+    let id = taskbar_created();
     // Zero means a failure, and is a real message too (WM_NULL).
     id != 0 && msg == id
+}
+
+/// The id of the message that Windows sends when the taskbar was
+/// (re)created; zero if it has none.
+pub(crate) fn taskbar_created() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        // SAFETY: the name is a static wide string.
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+    })
 }
 
 /// Whether widgets standing at `current` (in order) may stay there.
