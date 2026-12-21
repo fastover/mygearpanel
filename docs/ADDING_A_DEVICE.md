@@ -164,7 +164,11 @@ A second vendor needs more than its rows:
   and holds a found process open until it exits
   (`omnigear_win::ProcessWatch` takes any list of names). A matching
   process that cannot be opened with `SYNCHRONIZE` (another user, a
-  higher integrity level) counts as not running.
+  higher integrity level) counts as not running;
+- its vendor ID, next to `LOGITECH_VENDOR_ID` in `omnigear-devices`, and a
+  watch for its arrivals in `SystemEnvironment` (same `devices.rs`;
+  `omnigear_win::DeviceArrivals` watches one vendor). Without it a device
+  plugged in while the app runs is not found.
 
 ## 8. Implement or extend the driver
 

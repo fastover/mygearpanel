@@ -194,15 +194,17 @@ fn run(options: &Options) -> Result<(), omnigear_win::Error> {
 }
 
 /// Shows the window (`toggle`: or hides it, see `Shell::toggle_window`) and
-/// tells the device worker, so it looks for G HUB: it does not look on a
-/// timer. A toggle that hides costs one extra look. A window shown at
-/// start needs no message: the worker looks when it starts. A window a
-/// second copy brought up comes here too, as the shell state's
+/// tells the device worker when it shows it, so it looks for G HUB and for
+/// devices that are not connected: it does not look on a timer. A window
+/// shown at start needs no message: the worker looks when it starts. A
+/// window a second copy brought up comes here too, as the shell state's
 /// `on_shown_by_another_copy`.
 #[cfg(windows)]
 fn show_window(shell: &omnigear_win::Shell, commands: Option<&CommandSender>, toggle: bool) {
     if toggle {
-        shell.toggle_window();
+        if !shell.toggle_window() {
+            return;
+        }
     } else {
         shell.show_window();
     }

@@ -42,8 +42,9 @@ know nothing about devices, and the drivers know nothing about windows. Only
   lists the HID interfaces (through `omnigear-win`), opens a transport to
   each one a driver claims and asks that driver which devices answer
   behind it (Logitech: `omnigear_logitech::find_mice`). A device that is
-  asleep is left out; a mouse on cable and receiver is listed once, on the
-  cable. On other systems the list is empty.
+  asleep is left out (only `connected_devices_noting`, for the app's worker,
+  returns it, as a waiting device); a mouse on cable and receiver is listed
+  once, on the cable. On other systems the list is empty.
 - **transports**: implementations of `Transport`. `omnigear-win` holds the
   Windows HID transports and is the only place that opens devices. `MockTransport`
   (in core, behind the `testing` feature) records writes and replays answers
@@ -150,44 +151,59 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   through a `Proxy` (a channel plus a posted window message that wakes the
   UI thread).
 - The devices belong to one long-lived thread, the device worker
-  (`omnigear-app/src/devices.rs`), started when the window is shown. It
-  takes `devices::Command`s (`Effect::ApplySetting` becomes
-  `Command::Apply`) and reports `Msg::SearchingDevices`,
-  `Msg::DevicesChanged` (only when the list changed), `Msg::ApplyFailed`,
-  `Msg::SaveFailed` and `Msg::GHubRunning`; failures are data
-  (`DeviceFailure`, `SaveFailure`) that the page words in its language. It
-  sends the saved settings again on every connect (start,
-  `DeviceEvent::Connected`, a rescan that finds the device, G HUB closed)
-  and lists the HID devices again every `RESCAN_INTERVAL` (3 s) while a
-  device is missing, skipping connected devices before anything is sent to
-  them. On a reconnect it first calls `Device::take_control` (Logitech:
-  back to host mode, the mouse wakes in onboard mode), then sends the
-  values. Requests for the same setting are merged, so only the latest
-  value is sent. Between turns the worker sleeps until a device's HID
-  read event (`Device::wait_handles`), a command (the UI's
-  `wake::CommandSender` sets an event after every send and when dropped),
-  the exit of a running G HUB or the next deadline (rescan while a device
-  is missing, settings file); it has no poll period and no timer, so with
-  every device connected and nothing to save it sleeps without a time
-  limit. G HUB is looked for (`Environment::watch_g_hub`, the process
-  names in `G_HUB_PROCESSES`) at start, on every rescan, on
-  `DeviceEvent::Connected` and on `Command::WindowShown` (the UI sends it
-  when it shows its window, also when a second copy of the app brought it
-  up); while G HUB runs, the worker holds its
-  process open (`omnigear_win::ProcessWatch`) and waits on it with the
-  devices. Setting `OMNIGEAR_LOG=<file>`
-  makes the worker append a diagnostic log (raw notification bytes, device
-  events, rescans, every value sent or read).
-  A mouse that the receiver reports as paired but asleep at start is a
-  waiting slot: discovery hands the worker a device that holds the receiver
-  handle and nothing else (`Device::is_waiting`). The worker lists it as
-  disconnected and sends it nothing. A rescan skips only connected slots, so
-  it probes a waiting or sleeping slot again and the result replaces the
-  slot (the old handle is dropped). When its link-up report arrives
-  (`DeviceEvent::Connected`), the worker drops the waiting handle and
-  rescans at once, which connects the real mouse and sends the saved
-  settings. A link error that breaks a handle (apply, take control, sync)
-  drops it too, which frees the handle.
+  (`omnigear-app/src/devices.rs`), started when the window is shown. It takes
+  `devices::Command`s (`Effect::ApplySetting` becomes `Command::Apply`) and
+  reports `Msg::SearchingDevices`, `Msg::DevicesChanged` (only when the list
+  changed), `Msg::ApplyFailed`, `Msg::SaveFailed` and `Msg::GHubRunning`;
+  failures are data (`DeviceFailure`, `SaveFailure`) that the page words in
+  its language. It sends the saved settings again on every connect (start,
+  `DeviceEvent::Connected`, a rescan that finds the device, G HUB closed) and
+  lists the HID devices again when told to (a device of the vendor arrived, a
+  link went down within 5 s of that, a handle was lost or failed, a waiting
+  mouse woke up, the window was shown while there is no device or one is not
+  connected), skipping connected devices before anything is sent to them. A
+  failure (a lost handle, a rescan that leaves a slot without a handle or
+  notes a failed probe step) plans the next rescan from one budget: at once,
+  then after 1, 2 and 4 s (`RETRY_DELAYS`), then none. Every rescan uses a
+  step of it, so a failure soon after a rescan starts with the 1 s step; one
+  over 60 s after the last rescan starts a new budget (a comparison, never a
+  wakeup). An arrival, the exit of G HUB or such a showing of the window
+  refills the budget, and so does a device's `Connected` when the last rescan was at least 10 s ago
+  (`REFILL_AFTER`): a rescan may itself make the receiver report a link up. A
+  `Connected` sooner than that takes the next step; with none left it gets one
+  last rescan 10 s after the previous one, once per budget. A rescan that
+  succeeds does not refill it (a device that fails again would loop). This is
+  not periodic scanning: with nothing failed the worker sleeps. On a reconnect
+  it first calls `Device::take_control` (Logitech: back to host mode, the
+  mouse wakes in onboard mode), then sends the values. Requests for the same
+  setting are merged, so only the latest value is sent. Between turns the
+  worker sleeps until a device's HID read event (`Device::wait_handles`), a
+  command (the UI's `wake::CommandSender` sets an event after every send and
+  when dropped), the exit of a running G HUB, the arrival of a device
+  (`Environment::arrival_handle`, `omnigear_win::DeviceArrivals`) or the
+  deadline of the settings file, a retry or a lost device (forgotten after 10
+  minutes, `FORGET_AFTER`); it has no poll period, so with nothing to save,
+  retry or forget it sleeps without a time limit. G HUB is looked for
+  (`Environment::watch_g_hub`, the process names in `G_HUB_PROCESSES`) at
+  start, on every rescan, on `DeviceEvent::Connected` and on
+  `Command::WindowShown` (the UI sends it when it shows its window, also when
+  a second copy of the app brought it up); while G HUB runs, the worker holds
+  its process open (`omnigear_win::ProcessWatch`) and waits on it with the
+  devices. Setting `OMNIGEAR_LOG=<file>` makes the worker append a diagnostic
+  log (raw notification bytes, device events, rescans, every value sent or
+  read).
+  A mouse that the receiver reports as paired but asleep at start is a waiting
+  slot: discovery hands the worker a device that holds the receiver handle and
+  nothing else (`Device::is_waiting`). The worker lists it as disconnected and
+  sends it nothing. A rescan skips only connected slots, so it probes a
+  waiting or sleeping slot again and the result replaces the slot (the old
+  handle is dropped); a mouse that is still asleep replaces only the handle,
+  so its values stay listed. When its link-up report arrives
+  (`DeviceEvent::Connected`), the worker rescans, which connects the real
+  mouse and sends the saved settings: at once, or with the next retry step
+  when the last rescan was less than 10 s ago. The waiting handle stays until
+  the rescan replaces it. A link error that breaks a handle (apply, take
+  control, sync) drops it.
 
 ## Updates
 
