@@ -178,6 +178,16 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   devices. Setting `OMNIGEAR_LOG=<file>`
   makes the worker append a diagnostic log (raw notification bytes, device
   events, rescans, every value sent or read).
+  A mouse that the receiver reports as paired but asleep at start is a
+  waiting slot: discovery hands the worker a device that holds the receiver
+  handle and nothing else (`Device::is_waiting`). The worker lists it as
+  disconnected and sends it nothing. A rescan skips only connected slots, so
+  it probes a waiting or sleeping slot again and the result replaces the
+  slot (the old handle is dropped). When its link-up report arrives
+  (`DeviceEvent::Connected`), the worker drops the waiting handle and
+  rescans at once, which connects the real mouse and sends the saved
+  settings. A link error that breaks a handle (apply, take control, sync)
+  drops it too, which frees the handle.
 
 ## Updates
 

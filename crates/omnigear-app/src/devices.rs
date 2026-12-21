@@ -559,7 +559,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             Err(error) => {
                 self.report(failure(FailureReason::from_error(&error)));
                 if is_link_error(&error) {
-                    self.mark_disconnected(index);
+                    self.drop_handle(index);
                 }
             }
         }
@@ -636,6 +636,17 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         match event {
             Ok(None) => return false,
             Ok(Some(DeviceEvent::Connected)) => {
+                if self.slots[index]
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.is_waiting())
+                {
+                    // The mouse woke up: the handle that only waited for it
+                    // is replaced by a connection to the mouse itself.
+                    self.slots[index].device = None;
+                    self.rescan(self.now);
+                    return false;
+                }
                 let slot = &mut self.slots[index];
                 slot.connected = true;
                 slot.lost_since = None;
@@ -656,12 +667,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 // only a rescan can bring the device back.
                 eprintln!("omnigear: {} lost: {error}", self.slots[index].info.name);
                 self.log.note(|| "handle dropped".to_owned());
-                // Forgetting counts from now, even if the device was
-                // asleep long before.
-                let slot = &mut self.slots[index];
-                slot.device = None;
-                slot.lost_since = Some(self.now);
-                self.mark_disconnected(index);
+                self.drop_handle(index);
                 return false;
             }
         }
@@ -750,6 +756,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             // A second handle to a device already in use.
             return;
         }
+        let waiting = device.is_waiting();
         let capabilities = match device.capabilities() {
             Ok(capabilities) => capabilities,
             Err(error) => {
@@ -759,12 +766,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         };
         let slot = Slot {
             key,
-            connected: true,
+            connected: !waiting,
             lost_since: None,
             connection: device.connection(),
             capabilities,
             supported: device.supported_settings().to_vec(),
-            battery: device.battery().ok().flatten(),
+            battery: if waiting {
+                None
+            } else {
+                device.battery().ok().flatten()
+            },
             info,
             device: Some(device),
         };
@@ -775,7 +786,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.slots.push(slot);
             self.slots.len() - 1
         };
-        self.sync(index);
+        if !waiting {
+            self.sync(index);
+        }
         // Notifications read while waiting for the replies stay in the
         // driver; the next turn collects them before the worker sleeps.
         self.events_waiting = true;
@@ -801,7 +814,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             reason: FailureReason::from_error(&error),
         }));
         if is_link_error(&error) {
-            self.mark_disconnected(index);
+            self.drop_handle(index);
             return false;
         }
         // Not fatal: the values may still take effect.
@@ -848,7 +861,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     reason: FailureReason::from_error(&error),
                 }));
                 if is_link_error(&error) {
-                    self.mark_disconnected(index);
+                    self.drop_handle(index);
                     break;
                 }
             }
@@ -888,6 +901,17 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         let slot = &self.slots[index];
         slot.supported.contains(&SettingKind::DpiXy)
             && self.store.get(slot.key, SettingKind::DpiXy, None).is_some()
+    }
+
+    /// Drops the handle of a device whose link broke, so that a rescan
+    /// looks for it again (a rescan skips every slot that has a handle).
+    fn drop_handle(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        slot.device = None;
+        // Forgetting counts from now, even if the device was asleep long
+        // before.
+        slot.lost_since = Some(self.now);
+        self.mark_disconnected(index);
     }
 
     fn mark_disconnected(&mut self, index: usize) {
@@ -1102,6 +1126,8 @@ mod tests {
         connection: Connection,
         supported: Vec<SettingKind>,
         script: Shared,
+        /// Whether it is a mouse that is asleep, held through its receiver.
+        waiting: bool,
     }
 
     impl ScriptedDevice {
@@ -1135,6 +1161,26 @@ mod tests {
                     SettingKind::LiftOff,
                 ],
                 script: Arc::clone(&script),
+                waiting: false,
+            };
+            (Box::new(device), script)
+        }
+
+        /// Returns the same mouse as a waiting one: asleep at start, held
+        /// through its receiver, with no features and no settings.
+        fn waiting() -> (Box<dyn Device + Send>, Shared) {
+            let script = Arc::new(Mutex::new(Script::default()));
+            let device = Self {
+                info: DeviceInfo {
+                    vendor_id: 0x046D,
+                    product_id: KEY_PRODUCT_ID,
+                    name: "PRO X SUPERLIGHT 2".to_owned(),
+                    kind: DeviceKind::Mouse,
+                },
+                connection: Connection::Wireless,
+                supported: Vec::new(),
+                script: Arc::clone(&script),
+                waiting: true,
             };
             (Box::new(device), script)
         }
@@ -1169,6 +1215,15 @@ mod tests {
         }
 
         fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
+            if self.waiting {
+                return Ok(Capabilities {
+                    dpi: None,
+                    polling_rates: Vec::new(),
+                    lift_off: false,
+                    dpi_xy: false,
+                    battery: false,
+                });
+            }
             Ok(Capabilities {
                 // Finer steps below 1000, as mice report them.
                 dpi: Some(
@@ -1215,6 +1270,10 @@ mod tests {
             let applied = script.applied.len();
             script.take_control_calls.push(applied);
             script.take_control_errors.pop_front().map_or(Ok(()), Err)
+        }
+
+        fn is_waiting(&self) -> bool {
+            self.waiting
         }
 
         fn take_notes(&mut self) -> Vec<String> {
@@ -2321,6 +2380,155 @@ mod tests {
         assert_eq!(
             applied(&script),
             [Setting::Dpi(dpi(1650)), Setting::Dpi(dpi(1800))]
+        );
+    }
+
+    #[test]
+    fn a_waiting_device_is_listed_as_disconnected() {
+        let dir = TempDir::new("waiting-listed");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::waiting();
+        harness.will_find(vec![device]);
+
+        harness.worker.start(harness.start);
+
+        let view = harness.last_view().unwrap();
+        assert_eq!(view.key, KEY);
+        assert_eq!(view.connection, None);
+        let script = script.lock().unwrap();
+        assert_eq!(script.apply_calls, Vec::<Setting>::new());
+        assert_eq!(script.take_control_calls, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_waiting_device_that_connects_is_replaced_by_the_real_one() {
+        let dir = TempDir::new("waiting-connects");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, waiting_script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+        let (real, real_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![real]);
+        waiting_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+
+        // Well before the rescan interval: the event itself asks for it.
+        harness.turn_at(Duration::from_millis(10));
+
+        assert_eq!(
+            sorted(applied(&real_script)),
+            sorted(saved_settings(Connection::Wireless))
+        );
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wireless)
+        );
+        // The waiting handle is gone, and it was never sent anything.
+        assert_eq!(Arc::strong_count(&waiting_script), 1);
+        assert_eq!(
+            waiting_script.lock().unwrap().take_control_calls,
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn a_sleeping_slot_is_probed_again_and_replaced_by_a_waiting_device() {
+        let dir = TempDir::new("sleeping-reprobed");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_millis(10));
+        let (waiting, _) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.take_messages();
+
+        harness.turn_at(RESCAN_INTERVAL);
+
+        assert_eq!(*harness.connects.lock().unwrap(), [KEY_PRODUCT_ID; 2]);
+        // The old handle is dropped and there is still one slot.
+        assert_eq!(Arc::strong_count(&script), 1);
+        let views = harness
+            .take_messages()
+            .into_iter()
+            .rev()
+            .find_map(|msg| match msg {
+                Msg::DevicesChanged(views) => Some(views),
+                _ => None,
+            });
+        // The list did not change (one disconnected slot), or it has one.
+        assert!(views.is_none_or(|views| views.len() == 1));
+        assert_eq!(harness.worker.slots.len(), 1);
+        assert!(
+            harness.worker.slots[0]
+                .device
+                .as_ref()
+                .unwrap()
+                .is_waiting()
+        );
+    }
+
+    #[test]
+    fn a_waiting_device_whose_real_connect_fails_again_stays_one_waiting_slot() {
+        let dir = TempDir::new("waiting-again");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, waiting_script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+        let (again, _) = ScriptedDevice::waiting();
+        harness.will_find(vec![again]);
+        waiting_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+
+        harness.turn_at(Duration::from_millis(10));
+
+        assert_eq!(harness.worker.slots.len(), 1);
+        let slot = &harness.worker.slots[0];
+        assert!(!slot.connected);
+        assert!(slot.device.as_ref().unwrap().is_waiting());
+        assert_eq!(Arc::strong_count(&waiting_script), 1);
+        // One rescan at start and one for the event.
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_link_error_drops_the_handle_so_a_rescan_finds_the_device_again() {
+        let dir = TempDir::new("link-error-drops");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .apply_errors
+            .push_back(Error::Disconnected);
+        harness.apply(Setting::Dpi(dpi(1600)));
+        harness.turn_at(Duration::from_millis(10));
+        assert_eq!(harness.last_view().unwrap().connection, None);
+        let (again, again_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![again]);
+
+        harness.turn_at(RESCAN_INTERVAL);
+
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        assert_eq!(
+            sorted(applied(&again_script)),
+            sorted(saved_settings(Connection::Wired))
         );
     }
 
