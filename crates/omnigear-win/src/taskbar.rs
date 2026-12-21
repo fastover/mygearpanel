@@ -195,7 +195,7 @@ impl TaskbarWidgets {
     }
 
     /// Places the widgets again for the taskbar as it is now.
-    pub(crate) fn tick(&mut self) {
+    pub(crate) fn place_again(&mut self) {
         if self.requested.is_empty() && self.windows.is_empty() {
             return;
         }
@@ -239,7 +239,7 @@ impl TaskbarWidgets {
                 show_menu(self.host, menu, at).map(|index| WidgetAction::Menu(id, index))
             }
             WidgetEvent::DpiChanged => {
-                self.tick();
+                self.place_again();
                 None
             }
         }
