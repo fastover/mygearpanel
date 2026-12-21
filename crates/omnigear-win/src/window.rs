@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     SetProcessDpiAwarenessContext,
@@ -29,12 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT,
     IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MINMAXINFO,
-    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST,
+    WM_SETCURSOR, WM_SIZE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
@@ -83,6 +88,14 @@ const MISSED_TASKBAR_TIMER: usize = 3;
 /// Id of the timer that stands for a display change missed while the window
 /// was busy.
 const MISSED_DISPLAY_TIMER: usize = 4;
+/// Id of the timer that stands for a missed session lock while busy.
+const MISSED_SESSION_LOCK_TIMER: usize = 5;
+/// Id of the timer that stands for a missed session unlock while busy.
+const MISSED_SESSION_UNLOCK_TIMER: usize = 6;
+/// Id of the timer that stands for a missed system suspend while busy.
+const MISSED_SUSPEND_TIMER: usize = 7;
+/// Id of the timer that stands for a missed system resume while busy.
+const MISSED_RESUME_TIMER: usize = 8;
 /// "The mouse left the window" (winuser.h); defined here to avoid enabling
 /// a whole API area of the `windows` crate for one constant.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -92,6 +105,9 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_CANCELMODE: u32 = 0x001F;
 /// "The window lost the keyboard focus" (winuser.h).
 const WM_KILLFOCUS: u32 = 0x0008;
+/// `NOTIFY_FOR_THIS_SESSION` for `WTSRegisterSessionNotification`.
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+
 /// One notch of a mouse wheel.
 const WHEEL_DELTA: f32 = 120.0;
 
@@ -295,6 +311,12 @@ where
 
     state.borrow_mut().resize(hwnd);
     state.borrow_mut().update_icons(hwnd);
+    // Receive session lock/unlock notifications on this window so OLED updates
+    // pause while the screen is locked (failure is non-fatal).
+    // SAFETY: `hwnd` is our valid top-level window.
+    let session_registered =
+        unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+    state.borrow_mut().session.registered = session_registered;
     // The window is created without `WS_VISIBLE`, so a hidden start has
     // nothing to do. Calling `ShowWindow(SW_HIDE)` would be wrong: the first
     // `ShowWindow` call of a process takes its command from the way the
@@ -558,6 +580,86 @@ fn missed_message(timer: usize) -> Option<u32> {
     }
 }
 
+/// Returns `(timer_to_start, opposing_timer_to_cancel)` for a session lock,
+/// unlock, suspend or resume message that arrived while the window state was
+/// borrowed, so the latest state transition is replayed once it is free.
+fn missed_session_timer(msg: u32, wparam: WPARAM) -> Option<(usize, usize)> {
+    match msg {
+        WM_WTSSESSION_CHANGE => match u32::try_from(wparam.0).ok() {
+            Some(WTS_SESSION_LOCK) => {
+                Some((MISSED_SESSION_LOCK_TIMER, MISSED_SESSION_UNLOCK_TIMER))
+            }
+            Some(WTS_SESSION_UNLOCK) => {
+                Some((MISSED_SESSION_UNLOCK_TIMER, MISSED_SESSION_LOCK_TIMER))
+            }
+            _ => None,
+        },
+        WM_POWERBROADCAST => match u32::try_from(wparam.0).ok() {
+            Some(PBT_APMSUSPEND) => Some((MISSED_SUSPEND_TIMER, MISSED_RESUME_TIMER)),
+            Some(PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+                Some((MISSED_RESUME_TIMER, MISSED_SUSPEND_TIMER))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns the `(msg, wparam)` remembered by a missed session/power timer.
+fn missed_session_message(timer: usize) -> Option<(u32, WPARAM)> {
+    match timer {
+        MISSED_SESSION_LOCK_TIMER => {
+            Some((WM_WTSSESSION_CHANGE, WPARAM(WTS_SESSION_LOCK as usize)))
+        }
+        MISSED_SESSION_UNLOCK_TIMER => {
+            Some((WM_WTSSESSION_CHANGE, WPARAM(WTS_SESSION_UNLOCK as usize)))
+        }
+        MISSED_SUSPEND_TIMER => Some((WM_POWERBROADCAST, WPARAM(PBT_APMSUSPEND as usize))),
+        MISSED_RESUME_TIMER => Some((WM_POWERBROADCAST, WPARAM(PBT_APMRESUMEAUTOMATIC as usize))),
+        _ => None,
+    }
+}
+
+/// Tracks desktop lock and system sleep state so pause/resume fires once on transitions.
+#[derive(Default)]
+struct SessionPause {
+    registered: bool,
+    locked: bool,
+    suspended: bool,
+}
+
+impl SessionPause {
+    const fn is_paused(&self) -> bool {
+        self.locked || self.suspended
+    }
+
+    /// Updates lock/suspend flags from `(msg, wparam)` and returns the
+    /// Win32 `LRESULT` if `msg` is a session or power broadcast.
+    fn apply(&mut self, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_WTSSESSION_CHANGE => {
+                match u32::try_from(wparam.0).ok() {
+                    Some(WTS_SESSION_LOCK) => self.locked = true,
+                    Some(WTS_SESSION_UNLOCK) => self.locked = false,
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_POWERBROADCAST => {
+                match u32::try_from(wparam.0).ok() {
+                    Some(PBT_APMSUSPEND) => self.suspended = true,
+                    Some(PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+                        self.suspended = false;
+                    }
+                    _ => {}
+                }
+                Some(LRESULT(1))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Everything the window procedure needs, owned by [`run_app`].
 struct WindowState<Model, Msg> {
     program: Program<Model, Msg>,
@@ -571,6 +673,7 @@ struct WindowState<Model, Msg> {
     icons: Option<WindowIcons>,
     dpi: u32,
     tracking_mouse: bool,
+    session: SessionPause,
 }
 
 impl<Model, Msg: Clone> WindowState<Model, Msg> {
@@ -592,7 +695,50 @@ impl<Model, Msg: Clone> WindowState<Model, Msg> {
             icons: None,
             dpi: 96,
             tracking_mouse: false,
+            session: SessionPause::default(),
         })
+    }
+
+    /// Handles session lock/unlock and sleep/resume window messages, plus
+    /// missed-session timers replayed once the window state is free.
+    fn handle_session_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+        let (msg, wparam, override_result) = if msg == WM_TIMER
+            && let Some((replayed_msg, replayed_wparam)) = missed_session_message(wparam.0)
+        {
+            stop_timer(hwnd, wparam.0);
+            (replayed_msg, replayed_wparam, Some(LRESULT(0)))
+        } else {
+            (msg, wparam, None)
+        };
+        let was_paused = self.session.is_paused();
+        let result = self.session.apply(msg, wparam)?;
+        // A directly delivered message supersedes any pending missed timer
+        // of the same category.
+        match msg {
+            WM_WTSSESSION_CHANGE => {
+                stop_timer(hwnd, MISSED_SESSION_LOCK_TIMER);
+                stop_timer(hwnd, MISSED_SESSION_UNLOCK_TIMER);
+            }
+            WM_POWERBROADCAST => {
+                stop_timer(hwnd, MISSED_SUSPEND_TIMER);
+                stop_timer(hwnd, MISSED_RESUME_TIMER);
+            }
+            _ => {}
+        }
+        let now_paused = self.session.is_paused();
+        if was_paused != now_paused {
+            let event = self.shell_host.current.as_ref().and_then(|state| {
+                if now_paused {
+                    state.on_session_paused.clone()
+                } else {
+                    state.on_session_resumed.clone()
+                }
+            });
+            if let Some(event) = event {
+                self.dispatch(event);
+            }
+        }
+        Some(override_result.unwrap_or(result))
     }
 
     /// Hands what the shell should show for the current model to the shell
@@ -632,10 +778,24 @@ impl<Model, Msg: Clone> WindowState<Model, Msg> {
         }
     }
 
+    /// Unregisters session notifications and tears down the tray on window destroy.
+    fn on_destroy(&mut self, hwnd: HWND) {
+        if self.session.registered {
+            self.session.registered = false;
+            // SAFETY: `hwnd` was registered with `WTSRegisterSessionNotification`.
+            let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
+        }
+        self.hooks.closed.set(true);
+        self.shell_host.remove_tray();
+    }
+
     /// Handles one window message; `None` passes it to `DefWindowProcW`.
     fn handle(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         if let Some(chosen) = self.shell_host.handle(msg, wparam, lparam) {
             self.dispatch(chosen);
+        }
+        if let Some(result) = self.handle_session_message(hwnd, msg, wparam) {
+            return Some(result);
         }
         match msg {
             WM_APP_TRAY | WM_APP_WIDGET => {
@@ -666,8 +826,7 @@ impl<Model, Msg: Clone> WindowState<Model, Msg> {
             WM_DESTROY => {
                 // Closed without `Shell::quit`, e.g. with close to the
                 // background turned off.
-                self.hooks.closed.set(true);
-                self.shell_host.remove_tray();
+                self.on_destroy(hwnd);
                 Some(LRESULT(0))
             }
             WM_PAINT => {
@@ -1097,7 +1256,10 @@ extern "system" fn window_proc<Model: 'static, Msg: Clone + Send + 'static>(
             // changed display once. The timer repeats until the state is
             // free.
             Err(_) => {
-                if let Some(timer) = missed_timer(msg) {
+                if let Some((timer, opposing)) = missed_session_timer(msg, wparam) {
+                    stop_timer(hwnd, opposing);
+                    start_timer(hwnd, timer);
+                } else if let Some(timer) = missed_timer(msg) {
                     start_timer(hwnd, timer);
                 }
             }
@@ -1238,6 +1400,54 @@ mod tests {
         assert_eq!(missed_timer(WM_PAINT), None);
         assert_eq!(missed_message(SETTLE_TIMER), None);
         assert_eq!(missed_message(NOTIFY_TIMER), None);
+    }
+
+    #[test]
+    fn missed_session_and_power_messages_round_trip_and_cancel_opposites() {
+        let cases = [
+            (
+                WM_WTSSESSION_CHANGE,
+                WPARAM(WTS_SESSION_LOCK as usize),
+                MISSED_SESSION_LOCK_TIMER,
+                MISSED_SESSION_UNLOCK_TIMER,
+                WPARAM(WTS_SESSION_LOCK as usize),
+            ),
+            (
+                WM_WTSSESSION_CHANGE,
+                WPARAM(WTS_SESSION_UNLOCK as usize),
+                MISSED_SESSION_UNLOCK_TIMER,
+                MISSED_SESSION_LOCK_TIMER,
+                WPARAM(WTS_SESSION_UNLOCK as usize),
+            ),
+            (
+                WM_POWERBROADCAST,
+                WPARAM(PBT_APMSUSPEND as usize),
+                MISSED_SUSPEND_TIMER,
+                MISSED_RESUME_TIMER,
+                WPARAM(PBT_APMSUSPEND as usize),
+            ),
+            (
+                WM_POWERBROADCAST,
+                WPARAM(PBT_APMRESUMESUSPEND as usize),
+                MISSED_RESUME_TIMER,
+                MISSED_SUSPEND_TIMER,
+                WPARAM(PBT_APMRESUMEAUTOMATIC as usize),
+            ),
+        ];
+
+        let mut pause = SessionPause::default();
+        for (msg, wparam, expected_timer, expected_opposing, replayed_wparam) in cases {
+            assert_eq!(
+                missed_session_timer(msg, wparam),
+                Some((expected_timer, expected_opposing))
+            );
+            let (replayed_msg, replayed_wp) = missed_session_message(expected_timer).unwrap();
+            assert_eq!((replayed_msg, replayed_wp), (msg, replayed_wparam));
+            assert!(pause.apply(replayed_msg, replayed_wp).is_some());
+        }
+        assert!(!pause.is_paused());
+        assert_eq!(missed_session_timer(WM_PAINT, WPARAM(0)), None);
+        assert_eq!(missed_session_message(MISSED_DISPLAY_TIMER), None);
     }
 
     #[test]

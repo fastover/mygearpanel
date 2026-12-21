@@ -151,10 +151,10 @@ impl CommandSender {
     ///
     /// Returns the command if the worker is gone.
     pub fn send(&self, command: Command) -> Result<(), SendError<Command>> {
-        let result = self
-            .sender
-            .as_ref()
-            .map_or(Err(SendError(command)), |sender| sender.send(command));
+        let result = match self.sender.as_ref() {
+            Some(sender) => sender.send(command),
+            None => Err(SendError(command)),
+        };
         self.wake.set();
         result
     }

@@ -89,8 +89,7 @@ fn main() -> ExitCode {
 /// checked.
 #[cfg(windows)]
 fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    use omnigear_app::app::{self, APP_NAME, Effect};
-    use omnigear_app::devices::Command;
+    use omnigear_app::app::{self, APP_NAME};
     use omnigear_app::preferences::{self, Preferences};
     use omnigear_app::wake;
     use omnigear_ui::Theme;
@@ -157,37 +156,22 @@ fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
     model.searching = true;
     let (commands, worker_input) = split_channel(wake::channel());
     let mut worker = None;
+    let initial_oled = model.preferences.oled_configs().clone();
     let result = omnigear_win::run_app(
         &config,
         model,
-        |proxy| worker = start_worker(proxy, worker_input, simulated),
-        move |model, msg, proxy, shell| match app::update(model, msg) {
-            Effect::None => {}
-            Effect::CheckForUpdates => omnigear_app::start_update_check(proxy),
-            Effect::InstallUpdate => omnigear_app::start_update_install(proxy),
-            Effect::ApplySetting(device, setting) => {
-                // Fails only if the worker could not start, which was reported.
-                if let Some(commands) = &commands {
-                    let _ = commands.send(Command::Apply(device, setting));
-                }
-            }
-            Effect::ShowWindow => show_window(shell, commands.as_ref(), false),
-            Effect::ToggleWindow => show_window(shell, commands.as_ref(), true),
-            Effect::Exit => shell.quit(),
-            Effect::Notify { title, body } => shell.notify(&title, &body),
-            Effect::SetStartWithWindows(on) => {
-                if !simulated {
-                    set_autostart(on);
-                }
-                save_preferences(preferences_sender.as_ref(), model);
-            }
-            Effect::SavePreferences => save_preferences(preferences_sender.as_ref(), model),
-            // Simulated mice write no log, so there is nothing to show.
-            Effect::OpenLogFolder => {
-                if !simulated {
-                    open_log_folder();
-                }
-            }
+        |proxy| worker = start_worker(proxy, worker_input, simulated, initial_oled),
+        move |model, msg, proxy, shell| {
+            let effect = app::update(model, msg);
+            handle_effect(
+                effect,
+                model,
+                proxy,
+                shell,
+                commands.as_ref(),
+                preferences_sender.as_ref(),
+                simulated,
+            );
         },
         app::view,
         app::shell_state,
@@ -298,14 +282,19 @@ fn start_worker(
     proxy: &omnigear_ui::Proxy<omnigear_app::app::Msg>,
     input: std::io::Result<CommandInbox>,
     simulated: bool,
+    initial_oled: std::collections::BTreeMap<
+        omnigear_app::settings_store::DeviceKey,
+        omnigear_app::oled::OledConfig,
+    >,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let spawn = if simulated {
-        spawn_simulated
-    } else {
-        omnigear_app::devices::spawn
-    };
     input
-        .and_then(|inbox| spawn(proxy.clone(), inbox))
+        .and_then(|inbox| {
+            if simulated {
+                spawn_simulated(proxy.clone(), inbox)
+            } else {
+                omnigear_app::devices::spawn(proxy.clone(), inbox, initial_oled)
+            }
+        })
         .inspect_err(|err| {
             eprintln!("error: cannot start the device worker: {err}");
             let _ = proxy.send(omnigear_app::app::Msg::DeviceWorkerFailed(err.kind()));
@@ -344,6 +333,60 @@ fn spawn_simulated(
         eprintln!("error: cannot read the commands for the simulated mice: {err}");
     }
     Ok(worker)
+}
+
+/// Runs one [`Effect`](omnigear_app::app::Effect) returned by `app::update`.
+#[cfg(windows)]
+fn handle_effect(
+    effect: omnigear_app::app::Effect,
+    model: &omnigear_app::app::Model,
+    proxy: &omnigear_ui::Proxy<omnigear_app::app::Msg>,
+    shell: &omnigear_win::Shell,
+    commands: Option<&CommandSender>,
+    preferences_sender: Option<&std::sync::mpsc::Sender<omnigear_app::preferences::Preferences>>,
+    simulated: bool,
+) {
+    use omnigear_app::app::Effect;
+    use omnigear_app::devices::Command;
+
+    match effect {
+        Effect::None => {}
+        Effect::CheckForUpdates => omnigear_app::start_update_check(proxy),
+        Effect::InstallUpdate => omnigear_app::start_update_install(proxy),
+        Effect::ApplySetting(device, setting) => {
+            if let Some(commands) = commands {
+                let _ = commands.send(Command::Apply(device, setting));
+            }
+        }
+        Effect::UpdateOled(device, oled) => {
+            save_preferences(preferences_sender, model);
+            if let Some(commands) = commands {
+                let _ = commands.send(Command::SetOled(device, oled));
+            }
+        }
+        Effect::SetSessionPaused(paused) => {
+            if let Some(commands) = commands {
+                let _ = commands.send(Command::SetSessionPaused(paused));
+            }
+        }
+        Effect::ShowWindow => show_window(shell, commands, false),
+        Effect::ToggleWindow => show_window(shell, commands, true),
+        Effect::Exit => shell.quit(),
+        Effect::Notify { title, body } => shell.notify(&title, &body),
+        Effect::SetStartWithWindows(on) => {
+            if !simulated {
+                set_autostart(on);
+            }
+            save_preferences(preferences_sender, model);
+        }
+        Effect::SavePreferences => save_preferences(preferences_sender, model),
+        // Simulated mice write no log, so there is nothing to show.
+        Effect::OpenLogFolder => {
+            if !simulated {
+                open_log_folder();
+            }
+        }
+    }
 }
 
 /// Shows the window (`toggle`: or hides it, see `Shell::toggle_window`) and

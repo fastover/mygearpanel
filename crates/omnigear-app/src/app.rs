@@ -20,6 +20,7 @@ use crate::devices::{
 use crate::gallery::{self, Gallery, GalleryMsg};
 use crate::low_battery::LowBatteryWatch;
 use crate::mouse_page;
+use crate::oled::OledConfig;
 use crate::preferences::Preferences;
 use crate::settings_store::DeviceKey;
 use crate::updates::{self, UpdateResult, UpdateStatus};
@@ -284,6 +285,8 @@ pub enum Msg {
     SetStartWithWindows(bool),
     /// The user asked for the folder of the diagnostic log.
     OpenLogFolder,
+    /// The desktop session locked or went to sleep (`true`), or unlocked and woke (`false`).
+    SessionPaused(bool),
 }
 
 /// Work that [`update`] asks the caller to start.
@@ -301,6 +304,11 @@ pub enum Effect {
     /// Send [`Command::Apply`](crate::devices::Command::Apply) to the
     /// device worker.
     ApplySetting(DeviceKey, Setting),
+    /// Save preferences and send [`Command::SetOled`](crate::devices::Command::SetOled)
+    /// to the device worker.
+    UpdateOled(DeviceKey, OledConfig),
+    /// Tell the device worker whether the session is locked or asleep.
+    SetSessionPaused(bool),
     /// Show the window (also when it is hidden) and bring it to the front.
     ShowWindow,
     /// Hide the window if the user works in it, otherwise show it like
@@ -420,6 +428,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Effect {
             model.preferences.start_with_windows = on;
             Effect::SetStartWithWindows(on)
         }
+        Msg::SessionPaused(paused) => Effect::SetSessionPaused(paused),
     }
 }
 
@@ -462,6 +471,8 @@ pub fn shell_state(model: &Model) -> ShellState<Msg> {
         on_tray_click: Msg::ShowWindow,
         // Through `update`, so the device worker hears the window was shown.
         on_shown_by_another_copy: Msg::ShowWindow,
+        on_session_paused: Some(Msg::SessionPaused(true)),
+        on_session_resumed: Some(Msg::SessionPaused(false)),
         menu: vec![
             MenuItem {
                 label: strings.tray_open.to_owned(),

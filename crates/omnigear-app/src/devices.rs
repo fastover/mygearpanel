@@ -35,6 +35,7 @@
 //! sent. Failures are reported as data ([`DeviceFailure`], [`SaveFailure`]),
 //! which the UI words in its language.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,6 +52,10 @@ use omnigear_core::{
 use omnigear_ui::Proxy;
 
 use crate::app::Msg;
+use crate::oled::{
+    OLED_BITMAP_LEN, OLED_SHIFT_INTERVAL, OLED_SHIFT_OFFSETS, OledCadence, OledConfig,
+    OledInterval, OledMetric, OledSnapshot, render_oled_frame_shifted,
+};
 use crate::settings_store::{DeviceKey, SettingsStore, local_app_data_file};
 use crate::simulated::{SimulatedEnvironment, SimulatedMice};
 use crate::wake::{CommandInbox, Wake};
@@ -120,14 +125,61 @@ pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 const DRAIN_LIMIT: usize = 32;
 
 /// Something the UI asks the worker to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Send this setting to the device and save it.
     Apply(DeviceKey, Setting),
-    /// The window was shown: look for G HUB, so the page tells whether it
-    /// runs, and list the devices again if there is none or one is not
+    /// Update the live OLED display configuration of a device.
+    SetOled(DeviceKey, OledConfig),
+    /// Pause (`true`) or resume (`false`) OLED updates while the desktop is
+    /// locked or the computer is asleep.
+    SetSessionPaused(bool),
+    /// The window was shown: look for vendor apps, so the page tells whether
+    /// they run, and list the devices again if there is none or one is not
     /// connected.
     WindowShown,
+}
+
+/// Which OS telemetry values the worker needs for its active OLED displays.
+///
+/// Separate from `omnigear_win::TelemetryRequest` because `omnigear-win` is a
+/// Windows-only dependency while `omnigear-app` and its worker tests compile
+/// and run on Linux too, and `omnigear-core` holds only device protocols.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag independently enables one telemetry metric"
+)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerTelemetryRequest {
+    /// Read overall CPU load (%).
+    pub cpu_load: bool,
+    /// Read RAM usage (%).
+    pub ram_percent: bool,
+    /// Read NVIDIA GPU temperature (°C).
+    pub gpu_temp: bool,
+    /// Read local system clock (`HH:MM:SS`).
+    pub clock: bool,
+}
+
+impl WorkerTelemetryRequest {
+    const fn any(self) -> bool {
+        self.cpu_load || self.ram_percent || self.gpu_temp || self.clock
+    }
+}
+
+/// One OS telemetry sample returned by [`Environment::sample_telemetry`].
+///
+/// Mirrors `omnigear_win::TelemetrySample` so the worker stays platform-independent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerTelemetrySample {
+    /// NVIDIA GPU temperature in degrees Celsius.
+    pub gpu_temp_c: Option<i16>,
+    /// Overall CPU utilization in percent (`0..=100`).
+    pub cpu_load_percent: Option<u8>,
+    /// Physical memory usage in percent (`0..=100`).
+    pub ram_percent: Option<u8>,
+    /// Local wall-clock time as `(hour, minute, second)`.
+    pub clock: Option<(u8, u8, u8)>,
 }
 
 /// How the UI shows one device the worker knows.
@@ -248,10 +300,23 @@ pub trait Environment {
         None
     }
 
-    /// Sleeps until one of `handles` (of the open devices and G HUB) is
+    /// Sleeps until one of `handles` (of the open devices and vendor apps) is
     /// signalled, a command arrives or `timeout` has passed (`None`: no
     /// limit).
     fn wait(&mut self, handles: &[WaitHandle], timeout: Option<Duration>) -> WaitOutcome;
+
+    /// Reads the requested OS telemetry metrics for active OLED displays.
+    fn sample_telemetry(&mut self, _request: WorkerTelemetryRequest) -> WorkerTelemetrySample {
+        WorkerTelemetrySample::default()
+    }
+
+    /// Releases any lazily loaded OS telemetry resources while no OLED display
+    /// needs polling.
+    fn release_telemetry(&mut self) {}
+
+    /// Releases individual OS telemetry resources no longer needed by any
+    /// active OLED display.
+    fn release_unused_telemetry(&mut self, _keep_cpu_load: bool, _keep_gpu_temp: bool) {}
 }
 
 /// Why [`Environment::wait`] returned.
@@ -277,6 +342,10 @@ pub struct SystemEnvironment {
     /// could not be started.
     #[cfg(windows)]
     arrivals: Option<omnigear_win::DeviceArrivals>,
+    /// Lazy native Windows telemetry reader; preserves permanent unavailability
+    /// latches across pauses while unloading `nvml.dll` when not needed.
+    #[cfg(windows)]
+    telemetry: omnigear_win::SystemTelemetry,
 }
 
 impl SystemEnvironment {
@@ -300,6 +369,8 @@ impl SystemEnvironment {
                     None
                 }
             },
+            #[cfg(windows)]
+            telemetry: omnigear_win::SystemTelemetry::new(),
         }
     }
 }
@@ -355,6 +426,32 @@ impl Environment for SystemEnvironment {
 
     fn wait(&mut self, handles: &[WaitHandle], timeout: Option<Duration>) -> WaitOutcome {
         self.wake.wait(handles, timeout)
+    }
+
+    #[cfg(windows)]
+    fn sample_telemetry(&mut self, request: WorkerTelemetryRequest) -> WorkerTelemetrySample {
+        let sample = self.telemetry.sample(omnigear_win::TelemetryRequest {
+            cpu_load: request.cpu_load,
+            ram_percent: request.ram_percent,
+            gpu_temp: request.gpu_temp,
+            clock: request.clock,
+        });
+        WorkerTelemetrySample {
+            gpu_temp_c: sample.gpu_temp_c,
+            cpu_load_percent: sample.cpu_load_percent,
+            ram_percent: sample.ram_percent,
+            clock: sample.clock,
+        }
+    }
+
+    #[cfg(windows)]
+    fn release_telemetry(&mut self) {
+        self.telemetry.pause();
+    }
+
+    #[cfg(windows)]
+    fn release_unused_telemetry(&mut self, keep_cpu_load: bool, keep_gpu_temp: bool) {
+        self.telemetry.release_unused(keep_cpu_load, keep_gpu_temp);
     }
 }
 
@@ -465,6 +562,18 @@ impl EventLog {
     }
 }
 
+/// Whether an OLED slot needs an immediate redraw on the current turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum OledDirty {
+    /// No immediate redraw needed.
+    #[default]
+    None,
+    /// Only device battery changed: redraw using the cached OS telemetry sample.
+    BatteryOnly,
+    /// Configuration, connection or session changed: sample OS telemetry now.
+    Full,
+}
+
 /// One device the worker knows, connected or not.
 struct Slot {
     key: DeviceKey,
@@ -481,6 +590,23 @@ struct Slot {
     capabilities: Capabilities,
     supported: Vec<SettingKind>,
     battery: Option<Battery>,
+    /// Last 128×40 OLED bitmap sent to this device; identical frames are skipped.
+    oled_last_frame: Option<[u8; OLED_BITMAP_LEN]>,
+    /// Whether OmniGear is currently showing a picture on this device's OLED.
+    /// Cleared only when `clear_oled` runs or the device disconnects, so
+    /// forcing a redraw (`oled_last_frame = None`) right before turning OLED
+    /// off or pausing still clears the display.
+    oled_shown: bool,
+    /// Next scheduled OLED refresh time, or `None` when off / paused.
+    oled_next_due: Option<Instant>,
+    /// Next time the burn-in pixel shift advances (`None` when off / paused).
+    oled_shift_due: Option<Instant>,
+    /// Current index in [`OLED_SHIFT_OFFSETS`].
+    oled_shift_step: usize,
+    /// Whether the next missing CPU reading should retry after 2 s (baseline warmup).
+    oled_cpu_warmup: bool,
+    /// Whether this OLED slot needs an immediate refresh on the current turn.
+    oled_dirty: OledDirty,
 }
 
 impl Slot {
@@ -491,6 +617,23 @@ impl Slot {
             Some(_) => None,
             None => self.lost_since.map(|since| since + FORGET_AFTER),
         }
+    }
+
+    /// Clears the device's OLED display if a frame is shown, and drops the
+    /// cached frame and deadlines so the display redraws once re-enabled.
+    fn clear_oled(&mut self) {
+        self.oled_last_frame = None;
+        let was_shown = mem::take(&mut self.oled_shown);
+        if self.connected
+            && was_shown
+            && let Some(device) = self.device.as_mut()
+        {
+            let _ = device.clear_oled();
+        }
+        self.oled_next_due = None;
+        self.oled_shift_due = None;
+        self.oled_cpu_warmup = true;
+        self.oled_dirty = OledDirty::None;
     }
 }
 
@@ -618,6 +761,12 @@ pub struct Worker<E, S> {
     /// after the drain (its requests may have read notifications). The
     /// worker then does not sleep.
     events_waiting: bool,
+    /// Per-device OLED live display configurations.
+    oled_configs: BTreeMap<DeviceKey, OledConfig>,
+    /// Cached OS telemetry sample reused on battery-only redraws between polls.
+    last_telemetry: WorkerTelemetrySample,
+    /// Whether the desktop is locked or the computer is asleep (OLED paused).
+    session_paused: bool,
     /// The time of the current turn.
     now: Instant,
     log: EventLog,
@@ -645,10 +794,18 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             retries: Retries::default(),
             save_due: None,
             events_waiting: false,
+            oled_configs: BTreeMap::new(),
+            last_telemetry: WorkerTelemetrySample::default(),
+            session_paused: false,
             now,
             log: EventLog::off(now),
             stopped: false,
         }
+    }
+
+    /// Sets the initial per-device OLED configurations loaded from preferences.
+    pub fn set_oled_configs(&mut self, configs: BTreeMap<DeviceKey, OledConfig>) {
+        self.oled_configs = configs;
     }
 
     /// Appends a diagnostic log to the file at `path` from now on, renamed
@@ -671,11 +828,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         self.finish();
     }
 
-    /// Writes the settings file now if a change waits for [`SAVE_DELAY`].
+    /// Writes the settings file now if a change waits for [`SAVE_DELAY`] and
+    /// clears any active OLED displays on clean shutdown.
     pub fn finish(&mut self) {
         if self.save_due.is_some() {
             self.save_now();
         }
+        for slot in &mut self.slots {
+            slot.clear_oled();
+        }
+        self.environment.release_telemetry();
     }
 
     /// Tells the UI it searches, checks for G HUB, finds the devices and
@@ -727,6 +889,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         if self.save_due.is_some_and(|due| now >= due) {
             self.save_now();
         }
+        self.refresh_oleds(now);
         if self.stopped {
             return false;
         }
@@ -746,7 +909,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             handles.push(watch);
         }
         let vendor_app_end = handles.len();
-        let timeout = if self.events_waiting {
+        let timeout = if self.events_waiting || self.rescan_due {
             Some(Duration::ZERO)
         } else {
             self.next_deadline()
@@ -774,6 +937,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         [self.save_due, self.retries.due]
             .into_iter()
             .chain(self.slots.iter().map(Slot::forget_at))
+            .chain(self.slots.iter().map(|slot| slot.oled_next_due))
             .flatten()
             .min()
     }
@@ -795,6 +959,41 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     fn queue(&mut self, command: Command) {
         let (key, setting) = match command {
             Command::Apply(key, setting) => (key, setting),
+            Command::SetOled(key, config) => {
+                let off = config.cadence() == OledCadence::Off;
+                self.oled_configs.insert(key, config);
+                if let Some(slot) = self.slots.iter_mut().find(|slot| slot.key == key) {
+                    if off {
+                        slot.clear_oled();
+                    } else {
+                        slot.oled_last_frame = None;
+                        slot.oled_cpu_warmup = true;
+                        slot.oled_dirty = OledDirty::Full;
+                    }
+                }
+                return;
+            }
+            Command::SetSessionPaused(paused) => {
+                if self.session_paused != paused {
+                    self.session_paused = paused;
+                    if paused {
+                        for slot in &mut self.slots {
+                            slot.clear_oled();
+                        }
+                        self.last_telemetry = WorkerTelemetrySample::default();
+                        self.environment.release_telemetry();
+                    } else {
+                        for slot in &mut self.slots {
+                            if slot.capabilities.oled.is_some() {
+                                slot.oled_last_frame = None;
+                                slot.oled_cpu_warmup = true;
+                                slot.oled_dirty = OledDirty::Full;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             Command::WindowShown => {
                 self.vendor_app_check_due = true;
                 // Someone looks at the list: a device that is not connected
@@ -981,6 +1180,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             }
             Ok(Some(DeviceEvent::Battery(battery))) => {
                 self.slots[index].battery = Some(battery);
+                self.mark_battery_oleds_dirty();
                 self.publish();
             }
             Err(error) => {
@@ -999,9 +1199,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     /// for [`FORGET_AFTER`].
     fn forget_lost(&mut self, now: Instant) {
         let count = self.slots.len();
+        let lost_battery = self
+            .slots
+            .iter()
+            .any(|slot| slot.battery.is_some() && slot.forget_at().is_some_and(|due| now >= due));
         self.slots
             .retain(|slot| slot.forget_at().is_none_or(|due| now < due));
         if self.slots.len() != count {
+            if lost_battery {
+                self.mark_battery_oleds_dirty();
+            }
             self.publish();
         }
     }
@@ -1027,6 +1234,17 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         self.log
             .note(|| format!("vendor apps running: {running:?}"));
         self.report(Msg::VendorAppsRunning(running.clone()));
+        let gg_stopped = was_running.contains(&VendorApp::SteelSeriesGg)
+            && !running.contains(&VendorApp::SteelSeriesGg);
+        if gg_stopped {
+            let steelseries_vid = VendorApp::SteelSeriesGg.vendor_id();
+            for slot in &mut self.slots {
+                if slot.info.vendor_id == steelseries_vid && slot.capabilities.oled.is_some() {
+                    slot.oled_last_frame = None;
+                    slot.oled_dirty = OledDirty::Full;
+                }
+            }
+        }
         let g_hub_stopped = was_running.contains(&VendorApp::LogitechGHub)
             && !running.contains(&VendorApp::LogitechGHub);
         if g_hub_stopped {
@@ -1056,7 +1274,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     fn rescan(&mut self) {
         // Probe timeouts can make this slow; the worker may be stopped
         // meanwhile, so a waiting change must already be on disk.
-        self.finish();
+        if self.save_due.is_some() {
+            self.save_now();
+        }
         self.rescan_due = false;
         self.retries.due = None;
         self.retries.attempts += 1;
@@ -1142,6 +1362,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 return;
             }
         };
+        let has_oled = capabilities.oled.is_some();
         let slot = Slot {
             key,
             connected: !waiting,
@@ -1158,9 +1379,21 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     Err(_) => index.and_then(|index| self.slots[index].battery),
                 }
             },
+            oled_last_frame: None,
+            oled_shown: false,
+            oled_next_due: None,
+            oled_shift_due: None,
+            oled_shift_step: 0,
+            oled_cpu_warmup: true,
+            oled_dirty: if !waiting && has_oled {
+                OledDirty::Full
+            } else {
+                OledDirty::None
+            },
             info,
             device: Some(device),
         };
+        let has_battery = slot.battery.is_some();
         let index = if let Some(index) = index {
             self.slots[index] = slot;
             index
@@ -1168,6 +1401,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.slots.push(slot);
             self.slots.len() - 1
         };
+        if has_battery {
+            self.mark_battery_oleds_dirty();
+        }
         if !waiting {
             self.sync(index);
         }
@@ -1298,9 +1534,15 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     }
 
     fn mark_disconnected(&mut self, index: usize) {
+        let had_battery = self.slots[index].battery.is_some();
         let slot = &mut self.slots[index];
         slot.connected = false;
+        slot.oled_shown = false;
+        slot.oled_last_frame = None;
         slot.lost_since.get_or_insert(self.now);
+        if had_battery {
+            self.mark_battery_oleds_dirty();
+        }
         self.publish();
     }
 
@@ -1308,6 +1550,152 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     /// later change moves it again.
     fn schedule_save(&mut self) {
         self.save_due = Some(self.now + SAVE_DELAY);
+    }
+
+    /// Marks OLED slots displaying device battery dirty so they redraw on the
+    /// battery event without waiting for a timer.
+    fn mark_battery_oleds_dirty(&mut self) {
+        for slot in &mut self.slots {
+            if slot.connected
+                && slot.capabilities.oled.is_some()
+                && slot.oled_dirty == OledDirty::None
+                && self
+                    .oled_configs
+                    .get(&slot.key)
+                    .is_some_and(|cfg| cfg.enabled && cfg.contains(OledMetric::DeviceBattery))
+            {
+                slot.oled_dirty = OledDirty::BatteryOnly;
+            }
+        }
+    }
+
+    /// Updates active OLED displays that are due or dirty, enforcing the
+    /// stay-light rules (0 wakeups when off, disconnected, locked, or asleep;
+    /// once per 5 minutes for battery-only burn-in shift; once per minute for
+    /// clock-only; at most every 2 s for CPU/RAM/GPU; unchanged frames are
+    /// never re-sent; battery events reuse the cached OS telemetry sample).
+    fn refresh_oleds(&mut self, now: Instant) {
+        if self.session_paused {
+            for slot in &mut self.slots {
+                slot.oled_next_due = None;
+                slot.oled_shift_due = None;
+            }
+            self.last_telemetry = WorkerTelemetrySample::default();
+            self.environment.release_telemetry();
+            return;
+        }
+        let mut any_needs_os_telemetry = false;
+        let mut keep_cpu_load = false;
+        let mut keep_gpu_temp = false;
+        let mut request = WorkerTelemetryRequest::default();
+        let mut due_slots = Vec::new();
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if !slot.connected || slot.device.is_none() || slot.capabilities.oled.is_none() {
+                slot.oled_next_due = None;
+                slot.oled_shift_due = None;
+                continue;
+            }
+            let Some(config) = self.oled_configs.get(&slot.key) else {
+                slot.oled_next_due = None;
+                slot.oled_shift_due = None;
+                continue;
+            };
+            let cadence = config.cadence();
+            if cadence == OledCadence::Off {
+                slot.oled_next_due = None;
+                slot.oled_shift_due = None;
+                continue;
+            }
+            if matches!(cadence, OledCadence::Minute | OledCadence::Poll(_)) {
+                any_needs_os_telemetry = true;
+            }
+            keep_cpu_load |= config.contains(OledMetric::CpuLoad);
+            keep_gpu_temp |= config.contains(OledMetric::GpuTemp);
+            let timer_due = slot.oled_next_due.is_some_and(|due| now >= due);
+            let shift_due = slot.oled_shift_due.is_some_and(|due| now >= due);
+            let sample_due = slot.oled_dirty == OledDirty::Full
+                || (timer_due && matches!(cadence, OledCadence::Minute | OledCadence::Poll(_)));
+            if !sample_due && slot.oled_dirty != OledDirty::BatteryOnly && !shift_due {
+                continue;
+            }
+            if sample_due {
+                add_oled_metrics_to_request(config, &mut request);
+            }
+            due_slots.push((index, sample_due));
+        }
+        if any_needs_os_telemetry {
+            if !keep_cpu_load {
+                self.last_telemetry.cpu_load_percent = None;
+            }
+            if !keep_gpu_temp {
+                self.last_telemetry.gpu_temp_c = None;
+            }
+            self.environment
+                .release_unused_telemetry(keep_cpu_load, keep_gpu_temp);
+        } else {
+            self.last_telemetry = WorkerTelemetrySample::default();
+            self.environment.release_telemetry();
+        }
+        if due_slots.is_empty() {
+            return;
+        }
+        if request.any() {
+            let sampled = self.environment.sample_telemetry(request);
+            merge_telemetry_sample(&mut self.last_telemetry, request, sampled);
+        }
+        self.render_due_oled_slots(due_slots, now);
+    }
+
+    /// Renders and sends updated OLED frames for each due slot, dropping any
+    /// keyboard handle whose write fails with a link error.
+    fn render_due_oled_slots(&mut self, due_slots: Vec<(usize, bool)>, now: Instant) {
+        let battery_percent = self
+            .slots
+            .iter()
+            .find(|slot| slot.connected && slot.battery.is_some())
+            .and_then(|slot| slot.battery.map(|b| b.percent));
+        let snapshot = OledSnapshot {
+            gpu_temp_c: self.last_telemetry.gpu_temp_c,
+            cpu_load_percent: self.last_telemetry.cpu_load_percent,
+            ram_percent: self.last_telemetry.ram_percent,
+            device_battery_percent: battery_percent,
+            clock: self.last_telemetry.clock.map(|(h, m, _)| (h, m)),
+        };
+        let mut dropped = Vec::new();
+        for (index, sample_due) in due_slots {
+            let Some(config) = self.oled_configs.get(&self.slots[index].key).cloned() else {
+                continue;
+            };
+            let slot = &mut self.slots[index];
+            advance_oled_shift(slot, now);
+            let frame = render_oled_frame_shifted(&config, &snapshot, slot.oled_shift_step);
+            slot.oled_dirty = OledDirty::None;
+            let changed = slot.oled_last_frame.as_ref() != Some(&frame);
+            if changed
+                && let Some(device) = slot.device.as_mut()
+                && let Err(error) = device.write_oled(&frame)
+            {
+                self.log.note(|| format!("OLED write failed: {error}"));
+                if is_link_error(&error) {
+                    slot.oled_next_due = None;
+                    slot.oled_shift_due = None;
+                    dropped.push(index);
+                } else {
+                    slot.oled_next_due =
+                        schedule_oled_slot(slot, &config, self.last_telemetry, sample_due, now);
+                }
+                continue;
+            }
+            if changed {
+                slot.oled_last_frame = Some(frame);
+                slot.oled_shown = true;
+            }
+            slot.oled_next_due =
+                schedule_oled_slot(slot, &config, self.last_telemetry, sample_due, now);
+        }
+        for index in dropped {
+            self.drop_handle(index);
+        }
     }
 
     /// Writes the settings file now; a failure is reported and the values
@@ -1364,6 +1752,89 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     }
 }
 
+/// Marks the OS telemetry fields required by `config` in `request`.
+fn add_oled_metrics_to_request(config: &OledConfig, request: &mut WorkerTelemetryRequest) {
+    request.cpu_load |= config.contains(OledMetric::CpuLoad);
+    request.ram_percent |= config.contains(OledMetric::RamUsage);
+    request.gpu_temp |= config.contains(OledMetric::GpuTemp);
+    request.clock |= config.contains(OledMetric::Clock);
+}
+
+/// Copies the freshly sampled fields asked for in `request` into `cached`.
+fn merge_telemetry_sample(
+    cached: &mut WorkerTelemetrySample,
+    request: WorkerTelemetryRequest,
+    sampled: WorkerTelemetrySample,
+) {
+    if request.cpu_load {
+        cached.cpu_load_percent = sampled.cpu_load_percent;
+    }
+    if request.ram_percent {
+        cached.ram_percent = sampled.ram_percent;
+    }
+    if request.gpu_temp {
+        cached.gpu_temp_c = sampled.gpu_temp_c;
+    }
+    if request.clock {
+        cached.clock = sampled.clock;
+    }
+}
+
+/// Advances the OLED burn-in pixel shift once [`OLED_SHIFT_INTERVAL`] has passed.
+fn advance_oled_shift(slot: &mut Slot, now: Instant) {
+    if slot.oled_shift_due.is_some_and(|due| now >= due) {
+        slot.oled_shift_step = (slot.oled_shift_step + 1) % OLED_SHIFT_OFFSETS.len();
+        slot.oled_shift_due = Some(now + OLED_SHIFT_INTERVAL);
+    } else if slot.oled_shift_due.is_none() {
+        slot.oled_shift_due = Some(now + OLED_SHIFT_INTERVAL);
+    }
+}
+
+/// Computes the next OLED deadline for `slot`, keeping the existing poll
+/// deadline on battery-only redraws and doing a 2 s first follow-up after the
+/// initial CPU tick baseline.
+fn schedule_oled_slot(
+    slot: &mut Slot,
+    config: &OledConfig,
+    sample: WorkerTelemetrySample,
+    sample_due: bool,
+    now: Instant,
+) -> Option<Instant> {
+    let cadence = config.cadence();
+    if cadence == OledCadence::EventOnly {
+        return slot.oled_shift_due;
+    }
+    if !sample_due && slot.oled_next_due.is_some() {
+        return slot.oled_next_due;
+    }
+    if config.contains(OledMetric::CpuLoad)
+        && sample.cpu_load_percent.is_none()
+        && mem::take(&mut slot.oled_cpu_warmup)
+    {
+        return Some(now + OledInterval::Ms2000.as_duration());
+    }
+    if sample.cpu_load_percent.is_some() {
+        slot.oled_cpu_warmup = false;
+    }
+    next_oled_deadline(cadence, sample, now)
+}
+
+/// Computes the next OLED refresh deadline for `cadence` at `now`.
+fn next_oled_deadline(
+    cadence: OledCadence,
+    sample: WorkerTelemetrySample,
+    now: Instant,
+) -> Option<Instant> {
+    match cadence {
+        OledCadence::Off | OledCadence::EventOnly => None,
+        OledCadence::Minute => {
+            let secs_left = u64::from(60 - sample.clock.map_or(0, |(_, _, s)| s.min(59)));
+            Some(now + Duration::from_secs(secs_left.max(1)))
+        }
+        OledCadence::Poll(interval) => Some(now + interval),
+    }
+}
+
 /// Starts the device worker on its own thread.
 ///
 /// It loads the saved settings and keeps the diagnostic log at
@@ -1374,9 +1845,20 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
 /// # Errors
 ///
 /// Returns the I/O error if the thread cannot be started.
-pub fn spawn(proxy: Proxy<Msg>, inbox: CommandInbox) -> io::Result<JoinHandle<()>> {
+pub fn spawn(
+    proxy: Proxy<Msg>,
+    inbox: CommandInbox,
+    oled_configs: BTreeMap<DeviceKey, OledConfig>,
+) -> io::Result<JoinHandle<()>> {
     let path = SettingsStore::default_path();
-    spawn_worker(proxy, inbox, path, log_path(), SystemEnvironment::new)
+    spawn_worker(
+        proxy,
+        inbox,
+        path,
+        log_path(),
+        oled_configs,
+        SystemEnvironment::new,
+    )
 }
 
 /// Starts the device worker like [`spawn`], but over the simulated `mice`
@@ -1391,9 +1873,14 @@ pub fn spawn_simulated(
     mice: SimulatedMice,
     settings: PathBuf,
 ) -> io::Result<JoinHandle<()>> {
-    spawn_worker(proxy, inbox, Some(settings), None, |wake| {
-        SimulatedEnvironment::new(mice, wake)
-    })
+    spawn_worker(
+        proxy,
+        inbox,
+        Some(settings),
+        None,
+        BTreeMap::new(),
+        |wake| SimulatedEnvironment::new(mice, wake),
+    )
 }
 
 /// Starts the worker thread with the settings file at `path` and the
@@ -1404,6 +1891,7 @@ fn spawn_worker<E: Environment>(
     inbox: CommandInbox,
     path: Option<PathBuf>,
     log: Option<PathBuf>,
+    oled_configs: BTreeMap<DeviceKey, OledConfig>,
     environment: impl FnOnce(Arc<Wake>) -> E + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     let CommandInbox { receiver, wake } = inbox;
@@ -1415,6 +1903,7 @@ fn spawn_worker<E: Environment>(
                 .map_or_else(SettingsStore::default, SettingsStore::load);
             let send = move |msg| proxy.send(msg);
             let mut worker = Worker::new(environment(wake), send, store, path);
+            worker.set_oled_configs(oled_configs);
             if let Some(log) = log
                 && let Err(error) = worker.log_to(&log, LOG_LIMIT)
             {
@@ -1766,6 +2255,126 @@ mod tests {
     /// The handle the fake arrival watch returns.
     const ARRIVAL_HANDLE: WaitHandle = WaitHandle(101);
 
+    /// Device key of the fake OLED keyboard used in tests.
+    const OLED_KEY: DeviceKey = DeviceKey::new(0x1038, 0x1610);
+
+    #[derive(Default)]
+    struct OledState {
+        frames: Vec<Vec<u8>>,
+        clears: usize,
+        disconnected: bool,
+        protocol_error: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct OledProbe(Arc<Mutex<OledState>>);
+
+    impl OledProbe {
+        fn frames(&self) -> Vec<Vec<u8>> {
+            self.0.lock().unwrap().frames.clone()
+        }
+
+        fn clears(&self) -> usize {
+            self.0.lock().unwrap().clears
+        }
+
+        fn disconnect(&self) {
+            self.0.lock().unwrap().disconnected = true;
+        }
+
+        fn fail_protocol(&self) {
+            self.0.lock().unwrap().protocol_error = true;
+        }
+    }
+
+    struct FakeOledKeyboard {
+        info: DeviceInfo,
+        state: Arc<Mutex<OledState>>,
+    }
+
+    impl FakeOledKeyboard {
+        fn boxed() -> (Box<dyn Device + Send>, OledProbe) {
+            let state = Arc::new(Mutex::new(OledState::default()));
+            let device = Self {
+                info: DeviceInfo {
+                    vendor_id: 0x1038,
+                    product_id: 0x1610,
+                    name: "Apex Pro".to_owned(),
+                    kind: DeviceKind::Keyboard,
+                },
+                state: Arc::clone(&state),
+            };
+            (Box::new(device), OledProbe(state))
+        }
+    }
+
+    impl Device for FakeOledKeyboard {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn supported_settings(&self) -> &[SettingKind] {
+            &[]
+        }
+
+        fn apply(&mut self, setting: Setting) -> omnigear_core::Result<()> {
+            Err(Error::UnsupportedSetting(setting.kind()))
+        }
+
+        fn connection(&self) -> Connection {
+            Connection::Wired
+        }
+
+        fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
+            Ok(Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: Some(omnigear_core::OledSpec {
+                    width: 128,
+                    height: 40,
+                }),
+            })
+        }
+
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+            Err(Error::UnsupportedSetting(kind))
+        }
+
+        fn battery(&mut self) -> omnigear_core::Result<Option<Battery>> {
+            Ok(None)
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> omnigear_core::Result<Option<DeviceEvent>> {
+            Ok(None)
+        }
+
+        fn write_oled(&mut self, pixels: &[u8]) -> omnigear_core::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            if state.disconnected {
+                return Err(Error::Disconnected);
+            }
+            if state.protocol_error {
+                return Err(Error::Protocol {
+                    message: "simulated protocol error".to_owned(),
+                });
+            }
+            state.frames.push(pixels.to_vec());
+            Ok(())
+        }
+
+        fn clear_oled(&mut self) -> omnigear_core::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            if state.disconnected {
+                return Err(Error::Disconnected);
+            }
+            state.clears += 1;
+            Ok(())
+        }
+    }
+
     /// Discovery results and the G HUB state, set by the test.
     #[derive(Default)]
     struct FakeEnvironment {
@@ -1796,6 +2405,12 @@ mod tests {
         /// the worker sleeps; that `wait` then returns
         /// [`WaitOutcome::Command`].
         during_wait: Option<Box<dyn FnOnce()>>,
+        /// Fake telemetry sample returned to the worker.
+        telemetry: Arc<Mutex<WorkerTelemetrySample>>,
+        /// Number of `sample_telemetry` calls made.
+        telemetry_calls: Arc<AtomicUsize>,
+        /// Number of `release_telemetry` calls made.
+        telemetry_released: Arc<AtomicUsize>,
     }
 
     impl Environment for FakeEnvironment {
@@ -1856,6 +2471,15 @@ mod tests {
             }
             outcome
         }
+
+        fn sample_telemetry(&mut self, _request: WorkerTelemetryRequest) -> WorkerTelemetrySample {
+            self.telemetry_calls.fetch_add(1, Ordering::SeqCst);
+            *self.telemetry.lock().unwrap()
+        }
+
+        fn release_telemetry(&mut self) {
+            self.telemetry_released.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// A fresh folder under the system temp folder; removed on drop.
@@ -1896,6 +2520,9 @@ mod tests {
         messages: Arc<Mutex<Vec<Msg>>>,
         /// What `send` answers: `false` means the UI is gone.
         accept: Arc<AtomicBool>,
+        telemetry: Arc<Mutex<WorkerTelemetrySample>>,
+        telemetry_calls: Arc<AtomicUsize>,
+        telemetry_released: Arc<AtomicUsize>,
         commands: Sender<Command>,
         receiver: Receiver<Command>,
         path: PathBuf,
@@ -1915,6 +2542,9 @@ mod tests {
             let signalled = Arc::clone(&environment.signalled);
             let scans = Arc::clone(&environment.scans);
             let connects = Arc::clone(&environment.connects);
+            let telemetry = Arc::clone(&environment.telemetry);
+            let telemetry_calls = Arc::clone(&environment.telemetry_calls);
+            let telemetry_released = Arc::clone(&environment.telemetry_released);
             let messages = Arc::new(Mutex::new(Vec::new()));
             let accept = Arc::new(AtomicBool::new(true));
             let sink = Arc::clone(&messages);
@@ -1936,6 +2566,9 @@ mod tests {
                 connects,
                 messages,
                 accept,
+                telemetry,
+                telemetry_calls,
+                telemetry_released,
                 commands,
                 receiver,
                 path: path.to_owned(),
@@ -2012,6 +2645,30 @@ mod tests {
                     _ => None,
                 })
                 .unwrap_or_default()
+        }
+
+        fn last_view_for(&self, key: DeviceKey) -> Option<DeviceView> {
+            self.messages
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|msg| match msg {
+                    Msg::DevicesChanged(views) => views.iter().find(|v| v.key == key).cloned(),
+                    _ => None,
+                })
+        }
+
+        fn set_telemetry(&self, sample: WorkerTelemetrySample) {
+            *self.telemetry.lock().unwrap() = sample;
+        }
+
+        fn telemetry_calls(&self) -> usize {
+            self.telemetry_calls.load(Ordering::SeqCst)
+        }
+
+        fn telemetry_released(&self) -> usize {
+            self.telemetry_released.load(Ordering::SeqCst)
         }
     }
 
@@ -4231,5 +4888,592 @@ mod tests {
 
         assert_eq!(harness.scans.load(Ordering::SeqCst), scans_before + 1);
         assert_eq!(harness.last_views().len(), 2);
+    }
+
+    #[test]
+    fn oled_disabled_leaves_worker_sleeping_without_timeout() {
+        let dir = TempDir::new("oled-off");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness.turn_at(Duration::from_secs(1));
+
+        assert_eq!(wait_timeouts(&harness), [None]);
+        assert_eq!(oled.frames().len(), 0);
+        assert_eq!(harness.telemetry_calls(), 0);
+    }
+
+    #[test]
+    fn oled_battery_only_wakes_only_on_battery_events_with_no_timer() {
+        let dir = TempDir::new("oled-battery-only");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (mouse, mouse_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![mouse, keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::DeviceBattery],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(wait_timeouts(&harness), [Some(OLED_SHIFT_INTERVAL)]);
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(harness.telemetry_calls(), 0);
+
+        mouse_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Battery(
+                Battery::new(60, false).unwrap(),
+            ))));
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(oled.frames().len(), 2);
+        assert_eq!(
+            wait_timeouts(&harness),
+            [Some(OLED_SHIFT_INTERVAL), Some(Duration::from_secs(299)),]
+        );
+
+        // After 5 minutes with no battery change, the burn-in shift redraws.
+        harness.turn_at(Duration::from_secs(1) + OLED_SHIFT_INTERVAL);
+        assert_eq!(oled.frames().len(), 3);
+        assert_ne!(oled.frames()[1], oled.frames()[2]);
+        assert_eq!(harness.telemetry_calls(), 0);
+    }
+
+    #[test]
+    fn oled_clock_only_schedules_next_minute_boundary() {
+        let dir = TempDir::new("oled-clock-minute");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            clock: Some((21, 30, 15)),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::Clock],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(wait_timeouts(&harness), [Some(Duration::from_secs(45))]);
+    }
+
+    #[test]
+    fn oled_polled_metrics_deduplicate_unchanged_frames_and_respect_interval() {
+        let dir = TempDir::new("oled-dedup");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            gpu_temp_c: Some(60),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::GpuTemp],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(wait_timeouts(&harness), [Some(Duration::from_secs(2))]);
+
+        // Unchanged temperature at next tick must not re-send the identical frame.
+        harness.turn_at(Duration::from_secs(3));
+        assert_eq!(oled.frames().len(), 1);
+
+        // Changed temperature sends a new frame.
+        harness.set_telemetry(WorkerTelemetrySample {
+            gpu_temp_c: Some(65),
+            ..WorkerTelemetrySample::default()
+        });
+        harness.turn_at(Duration::from_secs(5));
+        assert_eq!(oled.frames().len(), 2);
+    }
+
+    #[test]
+    fn oled_pauses_while_session_locked_and_resumes_on_unlock() {
+        let dir = TempDir::new("oled-lock-pause");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(40),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+
+        harness
+            .commands
+            .send(Command::SetSessionPaused(true))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(oled.clears(), 1);
+        assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
+        assert!(harness.telemetry_released() >= 1);
+
+        // Telemetry is unchanged on unlock/resume, yet the frame is sent again
+        // because pausing cleared the display (and sleep may reset it too).
+        harness
+            .commands
+            .send(Command::SetSessionPaused(false))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(3));
+        assert_eq!(oled.frames().len(), 2);
+        assert_eq!(oled.frames()[0], oled.frames()[1]);
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(Duration::from_secs(2)))
+        );
+    }
+
+    #[test]
+    fn oled_battery_only_clears_on_pause_and_redraws_unchanged_level_on_resume() {
+        let dir = TempDir::new("oled-battery-pause-resume");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        let (mouse, _mouse_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![mouse, keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::DeviceBattery],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(oled.clears(), 0);
+
+        // Lock / sleep clears the display and keeps zero timer wakeups.
+        harness
+            .commands
+            .send(Command::SetSessionPaused(true))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(oled.clears(), 1);
+        assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
+
+        // Unlock / wake with the same battery level must re-send the frame.
+        harness
+            .commands
+            .send(Command::SetSessionPaused(false))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(3));
+        assert_eq!(oled.frames().len(), 2);
+        assert_eq!(oled.frames()[0], oled.frames()[1]);
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(OLED_SHIFT_INTERVAL))
+        );
+    }
+
+    #[test]
+    fn oled_clears_on_disable_and_stops_on_unplug() {
+        let dir = TempDir::new("oled-disable-unplug");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(40),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::default(),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(oled.clears(), 1);
+        assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
+
+        // Re-enable and simulate cable unplug mid-write.
+        oled.disconnect();
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(3));
+        // Keyboard handle is dropped; worker plans rescan retry (not OLED tick).
+        assert_eq!(
+            harness
+                .last_view_for(OLED_KEY)
+                .and_then(|view| view.connection),
+            None
+        );
+    }
+
+    #[test]
+    fn oled_stays_lit_and_scheduled_across_a_rescan() {
+        let dir = TempDir::new("oled-rescan");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(42),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+        let released_before = harness.telemetry_released();
+
+        // Trigger a rescan (e.g. a mouse was plugged in).
+        harness.device_arrives_at(Duration::from_secs(2));
+
+        assert_eq!(oled.clears(), 0, "rescan must not clear an active OLED");
+        assert_eq!(
+            harness.telemetry_released(),
+            released_before,
+            "rescan must not tear down active telemetry"
+        );
+        assert!(
+            wait_timeouts(&harness).last().copied().flatten().is_some(),
+            "OLED schedule must stay active after rescan"
+        );
+    }
+
+    #[test]
+    fn oled_protocol_error_advances_deadline_instead_of_busy_looping() {
+        let dir = TempDir::new("oled-protocol-err");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(42),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        oled.fail_protocol();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+
+        assert_eq!(wait_timeouts(&harness), [Some(Duration::from_secs(2))]);
+    }
+
+    #[test]
+    fn oled_battery_only_redraws_placeholder_when_mouse_disconnects() {
+        let dir = TempDir::new("oled-battery-disconnect");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (mouse, mouse_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![mouse, keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::DeviceBattery],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+
+        mouse_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_secs(2));
+
+        assert_eq!(oled.frames().len(), 2);
+        assert_ne!(oled.frames()[0], oled.frames()[1]);
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(Duration::from_secs(299)))
+        );
+    }
+
+    #[test]
+    fn oled_write_link_error_rescans_on_next_turn_and_recovers_keyboard() {
+        let dir = TempDir::new("oled-write-rescan");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(42),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        oled.disconnect();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        // Fail after RETRY_QUIET (60 s) so `drop_handle` hits `RetryStep::Now`
+        // (`rescan_due = true`, `retries.due = None`). Without checking
+        // `rescan_due`, the worker would sleep until `FORGET_AFTER` (10 min).
+        harness.turn_at(Duration::from_secs(65));
+
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(Duration::ZERO))
+        );
+
+        let (recovered, recovered_oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![recovered]);
+        harness.turn_at(Duration::from_secs(65));
+
+        assert_eq!(
+            harness
+                .last_view_for(OLED_KEY)
+                .and_then(|view| view.connection),
+            Some(Connection::Wired)
+        );
+        assert_eq!(recovered_oled.frames().len(), 1);
+    }
+
+    #[test]
+    fn oled_battery_event_redraws_from_cached_telemetry_without_resampling() {
+        let dir = TempDir::new("oled-battery-no-resample");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.set_telemetry(WorkerTelemetrySample {
+            cpu_load_percent: Some(35),
+            ..WorkerTelemetrySample::default()
+        });
+        let (mouse, mouse_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![mouse, keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![
+                        crate::oled::OledMetric::CpuLoad,
+                        crate::oled::OledMetric::DeviceBattery,
+                    ],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(harness.telemetry_calls(), 1);
+        assert_eq!(oled.frames().len(), 1);
+
+        // Battery changes 0.5 s later: redraw immediately without sampling CPU again.
+        mouse_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Battery(
+                Battery::new(60, false).unwrap(),
+            ))));
+        harness.turn_at(Duration::from_millis(1500));
+        assert_eq!(harness.telemetry_calls(), 1);
+        assert_eq!(oled.frames().len(), 2);
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(Duration::from_millis(1500)))
+        );
+
+        // At t = 3.0 s (2 s after the first sample), telemetry is read again.
+        harness.turn_at(Duration::from_secs(3));
+        assert_eq!(harness.telemetry_calls(), 2);
+    }
+
+    #[test]
+    fn oled_cpu_baseline_schedules_first_refresh_after_two_seconds() {
+        let dir = TempDir::new("oled-cpu-warmup");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        // First sample has no CPU percent yet (only stored the baseline).
+        harness.set_telemetry(WorkerTelemetrySample::default());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms10000,
+                    vec![crate::oled::OledMetric::CpuLoad],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+        // First follow-up is after 2 s instead of waiting the full 10 s.
+        assert_eq!(wait_timeouts(&harness), [Some(Duration::from_secs(2))]);
+
+        // Once CPU percent is available, subsequent refreshes use the 10 s interval.
+        harness.set_telemetry(WorkerTelemetrySample {
+            cpu_load_percent: Some(44),
+            ..WorkerTelemetrySample::default()
+        });
+        harness.turn_at(Duration::from_secs(3));
+        assert_eq!(oled.frames().len(), 2);
+        assert_eq!(
+            wait_timeouts(&harness).last().copied(),
+            Some(Some(Duration::from_secs(10)))
+        );
+    }
+
+    #[test]
+    fn oled_clears_when_config_change_and_disable_arrive_in_one_turn() {
+        let dir = TempDir::new("oled-change-then-disable");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            ram_percent: Some(42),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(oled.clears(), 0);
+
+        // User changes the interval (which clears `oled_last_frame` to force a
+        // redraw) and immediately turns live stats off before the next turn.
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms5000,
+                    vec![crate::oled::OledMetric::RamUsage],
+                ),
+            ))
+            .unwrap();
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::default(),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+
+        assert_eq!(oled.clears(), 1);
+        assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
     }
 }
