@@ -24,7 +24,8 @@ not found: move it and run the command again. When a known model is
 connected by cable and through its receiver, it is listed once, on the
 cable; an unknown model may be listed twice.
 
-`get` and `set` work on the first device that `list` shows.
+`get` and `set` work on the first device in `list` that supports the
+requested setting (or has a battery, for `get battery`).
 
 ### `omnigear list`
 

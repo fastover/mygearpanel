@@ -561,6 +561,7 @@ version = "0.1.0"
 dependencies = [
  "omnigear-core",
  "omnigear-logitech",
+ "omnigear-steelseries",
  "omnigear-win",
 ]
 
@@ -570,6 +571,13 @@ version = "0.1.0"
 
 [[package]]
 name = "omnigear-logitech"
+version = "0.1.0"
+dependencies = [
+ "omnigear-core",
+]
+
+[[package]]
+name = "omnigear-steelseries"
 version = "0.1.0"
 dependencies = [
  "omnigear-core",

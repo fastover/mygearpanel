@@ -13,6 +13,7 @@ omnigear-core = { path = "../omnigear-core" }
 # Devices are found through the Windows HID API; elsewhere the list is empty.
 [target.'cfg(windows)'.dependencies]
 omnigear-logitech = { path = "../omnigear-logitech" }
+omnigear-steelseries = { path = "../omnigear-steelseries" }
 omnigear-win = { path = "../omnigear-win" }
 
 [lints]

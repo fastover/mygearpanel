@@ -27,10 +27,10 @@ USAGE:
 COMMANDS:
     list            List supported devices that are connected, with their
                     connection and battery
-    get <SETTING>   Read a setting of the first device in the list:
+    get <SETTING>   Read a setting of the first device that supports it:
                     dpi, dpi-xy, lift-off, polling-rate or battery
     set <SETTING> <VALUE>
-                    Change a setting of the first device in the list:
+                    Change a setting of the first device that supports it:
                     set dpi 1600, set dpi-xy 1600 800, set lift-off low,
                     set polling-rate 2000 (lift-off takes low, medium or
                     high, in lower case)
@@ -258,21 +258,27 @@ fn list(devices: &mut Devices) -> String {
         .join("\n")
 }
 
-/// Reads `query` from the first device.
+/// Reads `query` from the first device that supports it.
 fn get(query: Query, devices: &mut Devices) -> Result<String, CliError> {
-    let device = first_device(devices)?;
     match query {
-        Query::Battery => Ok(match device.battery()? {
-            Some(battery) => format_battery(battery),
-            None => "no battery".to_owned(),
-        }),
-        Query::Setting(kind) => Ok(format_setting(device.read(kind)?)),
+        Query::Battery => {
+            for device in devices.iter_mut() {
+                if let Some(battery) = device.battery()? {
+                    return Ok(format_battery(battery));
+                }
+            }
+            Err(CliError::Failed("no supported device found".to_owned()))
+        }
+        Query::Setting(kind) => {
+            let device = device_for_setting(devices, kind)?;
+            Ok(format_setting(device.read(kind)?))
+        }
     }
 }
 
-/// Applies `setting` to the first device.
+/// Applies `setting` to the first device that supports it.
 fn set(setting: Setting, devices: &mut Devices) -> Result<String, CliError> {
-    first_device(devices)?.apply(setting)?;
+    device_for_setting(devices, setting.kind())?.apply(setting)?;
     Ok(format!(
         "{} set to {}",
         setting.kind(),
@@ -280,12 +286,23 @@ fn set(setting: Setting, devices: &mut Devices) -> Result<String, CliError> {
     ))
 }
 
-/// Returns the device `get` and `set` work on: the first one found.
-fn first_device(devices: &mut Devices) -> Result<&mut (dyn Device + Send + 'static), CliError> {
+/// Returns the first device that supports `kind`.
+fn device_for_setting(
+    devices: &mut Devices,
+    kind: SettingKind,
+) -> Result<&mut (dyn Device + Send + 'static), CliError> {
+    if devices.is_empty()
+        || devices
+            .iter()
+            .all(|device| device.supported_settings().is_empty())
+    {
+        return Err(CliError::Failed("no supported device found".to_owned()));
+    }
     devices
-        .first_mut()
+        .iter_mut()
+        .find(|device| device.supported_settings().contains(&kind))
         .map(AsMut::as_mut)
-        .ok_or_else(|| CliError::Failed("no supported device found".to_owned()))
+        .ok_or_else(|| omnigear_core::Error::UnsupportedSetting(kind).into())
 }
 
 /// Formats the value of a setting.
@@ -384,12 +401,72 @@ mod tests {
         }
     }
 
+    /// A wired keyboard with no mouse settings and no battery.
+    struct FakeKeyboard {
+        info: DeviceInfo,
+    }
+
+    impl FakeKeyboard {
+        fn boxed() -> Box<dyn Device + Send> {
+            Box::new(Self {
+                info: DeviceInfo {
+                    vendor_id: 0x1038,
+                    product_id: 0x1610,
+                    name: "Apex Pro".to_owned(),
+                    kind: DeviceKind::Keyboard,
+                },
+            })
+        }
+    }
+
+    impl Device for FakeKeyboard {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn supported_settings(&self) -> &[SettingKind] {
+            &[]
+        }
+
+        fn apply(&mut self, setting: Setting) -> omnigear_core::Result<()> {
+            Err(omnigear_core::Error::UnsupportedSetting(setting.kind()))
+        }
+
+        fn connection(&self) -> Connection {
+            Connection::Wired
+        }
+
+        fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
+            Err(omnigear_core::Error::Disconnected)
+        }
+
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+            Err(omnigear_core::Error::UnsupportedSetting(kind))
+        }
+
+        fn battery(&mut self) -> omnigear_core::Result<Option<Battery>> {
+            Ok(None)
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> omnigear_core::Result<Option<DeviceEvent>> {
+            Ok(None)
+        }
+    }
+
     fn no_devices() -> Devices {
         Vec::new()
     }
 
     fn one_mouse() -> Devices {
         vec![FakeMouse::boxed()]
+    }
+
+    fn one_keyboard() -> Devices {
+        vec![FakeKeyboard::boxed()]
+    }
+
+    fn keyboard_and_mouse() -> Devices {
+        vec![FakeKeyboard::boxed(), FakeMouse::boxed()]
     }
 
     fn words(text: &str) -> Vec<String> {
@@ -598,9 +675,14 @@ mod tests {
 
     #[test]
     fn run_get_unsupported_setting_fails() {
-        let result = run(["get", "lift-off"], one_mouse);
+        let err = run(["get", "lift-off"], one_mouse).unwrap_err();
 
-        assert!(matches!(result, Err(CliError::Failed(_))));
+        assert_eq!(
+            err,
+            CliError::Failed(
+                omnigear_core::Error::UnsupportedSetting(SettingKind::LiftOff).to_string()
+            )
+        );
     }
 
     #[test]
@@ -612,6 +694,37 @@ mod tests {
             CliError::Failed("no supported device found".to_owned())
         );
         assert_eq!(err.exit_code(), ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn run_get_and_set_with_only_keyboard_fail() {
+        let no_device = Err(CliError::Failed("no supported device found".to_owned()));
+
+        assert_eq!(run(["get", "dpi"], one_keyboard), no_device);
+        assert_eq!(run(["set", "dpi", "1600"], one_keyboard), no_device);
+        assert_eq!(run(["get", "battery"], one_keyboard), no_device);
+    }
+
+    #[test]
+    fn run_get_and_set_pick_the_first_device_that_supports_the_setting() {
+        assert_eq!(
+            run(["get", "dpi"], keyboard_and_mouse),
+            Ok("800 DPI".to_owned())
+        );
+        assert_eq!(
+            run(["set", "dpi", "1600"], keyboard_and_mouse),
+            Ok("DPI set to 1600 DPI".to_owned())
+        );
+        assert_eq!(
+            run(["get", "battery"], keyboard_and_mouse),
+            Ok("80%, charging".to_owned())
+        );
+        assert_eq!(
+            run(["get", "lift-off"], keyboard_and_mouse),
+            Err(CliError::Failed(
+                omnigear_core::Error::UnsupportedSetting(SettingKind::LiftOff).to_string()
+            ))
+        );
     }
 
     #[test]
