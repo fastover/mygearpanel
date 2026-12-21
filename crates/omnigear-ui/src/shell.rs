@@ -60,6 +60,10 @@ pub struct ShellState<Msg> {
     pub on_tray_click: Msg,
     /// Sent when a second copy of the app brought the window to the front.
     pub on_shown_by_another_copy: Msg,
+    /// Sent when the desktop session locks or the computer goes to sleep.
+    pub on_session_paused: Option<Msg>,
+    /// Sent when the desktop session unlocks and the computer is awake.
+    pub on_session_resumed: Option<Msg>,
     /// Menu shared by the tray icon and the widgets.
     pub menu: Vec<MenuItem<Msg>>,
 }
