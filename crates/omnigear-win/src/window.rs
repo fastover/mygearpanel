@@ -42,7 +42,9 @@ use crate::icon::WindowIcons;
 use crate::paint::{
     PaintTarget, client_pixels, dips_to_pixels, dpi_scale, invalidate, pixels_to_dips, window_dpi,
 };
-use crate::taskbar::{TaskbarWidgets, WM_APP_WIDGET, WidgetAction, is_taskbar_created};
+use crate::taskbar::{
+    TaskbarWidgets, WM_APP_WIDGET, WidgetAction, is_taskbar_created, taskbar_created,
+};
 use crate::taskbar_watch::{Settling, TaskbarWatch, WM_APP_TASKBAR_CHANGED};
 use crate::tray::{Tray, TrayAction, WM_APP_TRAY};
 
@@ -72,6 +74,14 @@ const SETTLE_TIMER: usize = 2;
 /// How long after a change the taskbar widgets are placed once more, in
 /// milliseconds.
 const SETTLE_MS: u32 = 1_000;
+
+/// Id of the timer that stands for a new taskbar missed while the window
+/// was busy (see [`missed_timer`]).
+const MISSED_TASKBAR_TIMER: usize = 3;
+
+/// Id of the timer that stands for a display change missed while the window
+/// was busy.
+const MISSED_DISPLAY_TIMER: usize = 4;
 /// "The mouse left the window" (winuser.h); defined here to avoid enabling
 /// a whole API area of the `windows` crate for one constant.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -349,7 +359,7 @@ impl<Msg: Clone> ShellHost<Msg> {
         self.watch.watch(!state.widgets.is_empty());
         if state.widgets.is_empty() {
             self.settling.stop();
-            stop_settle_timer(self.hwnd);
+            stop_timer(self.hwnd, SETTLE_TIMER);
         }
         self.fitted = self.widgets.update(&state.widgets, theme);
         self.current = Some(state);
@@ -411,6 +421,16 @@ impl<Msg: Clone> ShellHost<Msg> {
                 .as_ref()
                 .map(|state| state.on_shown_by_another_copy.clone());
         }
+        // A message missed while the window was busy comes now. Its own
+        // parameters are lost, but nothing here reads them.
+        let msg = if msg == WM_TIMER
+            && let Some(missed) = missed_message(wparam.0)
+        {
+            stop_timer(self.hwnd, wparam.0);
+            missed
+        } else {
+            msg
+        };
         let chosen = self
             .handle_tray(msg, wparam, lparam)
             .or_else(|| self.handle_widgets(msg, wparam, lparam));
@@ -445,7 +465,7 @@ impl<Msg: Clone> ShellHost<Msg> {
                 self.watch.acknowledge();
                 if self.has_widgets() && self.settling.on_change() {
                     self.place_widgets();
-                    start_settle_timer(self.hwnd);
+                    start_timer(self.hwnd, SETTLE_TIMER);
                 }
                 None
             }
@@ -454,7 +474,7 @@ impl<Msg: Clone> ShellHost<Msg> {
                 // unread (see `window_proc`).
                 self.watch.acknowledge();
                 if !self.settling.on_timer() {
-                    stop_settle_timer(self.hwnd);
+                    stop_timer(self.hwnd, SETTLE_TIMER);
                 }
                 if self.has_widgets() {
                     self.place_widgets();
@@ -464,7 +484,7 @@ impl<Msg: Clone> ShellHost<Msg> {
             WM_DPICHANGED | WM_DISPLAYCHANGE if self.has_widgets() => {
                 self.place_widgets();
                 if self.settling.on_change() {
-                    start_settle_timer(self.hwnd);
+                    start_timer(self.hwnd, SETTLE_TIMER);
                 }
                 None
             }
@@ -473,7 +493,7 @@ impl<Msg: Clone> ShellHost<Msg> {
                 if self.has_widgets() {
                     self.watch.watch(true);
                     if self.settling.on_change() {
-                        start_settle_timer(self.hwnd);
+                        start_timer(self.hwnd, SETTLE_TIMER);
                     }
                 }
                 None
@@ -497,17 +517,39 @@ impl<Msg: Clone> ShellHost<Msg> {
     }
 }
 
-/// Starts the timer that places the widgets of window `hwnd` once more.
-fn start_settle_timer(hwnd: HWND) {
+/// Starts the timer `id` of window `hwnd`; it fires every [`SETTLE_MS`].
+fn start_timer(hwnd: HWND, id: usize) {
     // SAFETY: `hwnd` is our window; no callback, so it gets WM_TIMER.
-    unsafe { SetTimer(Some(hwnd), SETTLE_TIMER, SETTLE_MS, None) };
+    unsafe { SetTimer(Some(hwnd), id, SETTLE_MS, None) };
 }
 
-/// Stops the timer of [`start_settle_timer`].
-fn stop_settle_timer(hwnd: HWND) {
+/// Stops the timer `id` of window `hwnd`.
+fn stop_timer(hwnd: HWND, id: usize) {
     // Fails only if the timer is not running.
     // SAFETY: `hwnd` is our window.
-    let _ = unsafe { KillTimer(Some(hwnd), SETTLE_TIMER) };
+    let _ = unsafe { KillTimer(Some(hwnd), id) };
+}
+
+/// Returns the timer that remembers `msg` when it comes while the window
+/// is busy, for the messages that must not get lost. The tray icon needs
+/// them too: Explorer forgets it when it restarts.
+fn missed_timer(msg: u32) -> Option<usize> {
+    match msg {
+        WM_APP_TASKBAR_CHANGED => Some(SETTLE_TIMER),
+        WM_DISPLAYCHANGE => Some(MISSED_DISPLAY_TIMER),
+        _ if is_taskbar_created(msg) => Some(MISSED_TASKBAR_TIMER),
+        _ => None,
+    }
+}
+
+/// Returns the message that `timer` remembers. [`SETTLE_TIMER`] has none:
+/// it does the work itself.
+fn missed_message(timer: usize) -> Option<u32> {
+    match timer {
+        MISSED_TASKBAR_TIMER => Some(taskbar_created()),
+        MISSED_DISPLAY_TIMER => Some(WM_DISPLAYCHANGE),
+        _ => None,
+    }
 }
 
 /// Everything the window procedure needs, owned by [`run_app`].
@@ -1037,18 +1079,14 @@ extern "system" fn window_proc<Model: 'static, Msg: Clone + Send + 'static>(
             }
             // E.g. while a context menu is open. A change must not get
             // lost: no other WM_APP_TASKBAR_CHANGED is posted before this one
-            // is acknowledged, which the timer does once the state is free.
-            // A new taskbar and a changed display are lost the same way;
-            // placing the widgets again finds both (`place_again` notices a
-            // new taskbar). The timer repeats until the state is free.
-            Err(_)
-                if msg == WM_APP_TASKBAR_CHANGED
-                    || msg == WM_DISPLAYCHANGE
-                    || is_taskbar_created(msg) =>
-            {
-                start_settle_timer(hwnd);
+            // is acknowledged, and Windows tells about a new taskbar and a
+            // changed display once. The timer repeats until the state is
+            // free.
+            Err(_) => {
+                if let Some(timer) = missed_timer(msg) {
+                    start_timer(hwnd, timer);
+                }
             }
-            Err(_) => {}
         }
     }
     // SAFETY: forwards the unchanged arguments Windows gave us.
@@ -1126,6 +1164,21 @@ mod tests {
         let wparam = 0xff88_0000_usize;
 
         assert_eq!(high_word(wparam), -120);
+    }
+
+    #[test]
+    fn a_message_missed_while_busy_comes_back_from_its_timer() {
+        for msg in [taskbar_created(), WM_DISPLAYCHANGE] {
+            let timer = missed_timer(msg).unwrap();
+            assert_eq!(missed_message(timer), Some(msg));
+        }
+        assert_ne!(
+            missed_timer(taskbar_created()),
+            missed_timer(WM_DISPLAYCHANGE)
+        );
+        assert_eq!(missed_timer(WM_PAINT), None);
+        assert_eq!(missed_message(SETTLE_TIMER), None);
+        assert_eq!(missed_message(NOTIFY_TIMER), None);
     }
 
     #[test]
