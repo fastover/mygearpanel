@@ -10,6 +10,9 @@ use omnigear_core::{Connection, DeviceKind};
 /// USB vendor ID of Logitech.
 pub const VENDOR_ID: u16 = 0x046D;
 
+/// Executable names of Logitech G HUB processes that may change the same settings.
+pub const VENDOR_APP_PROCESSES: &[&str] = &["lghub_agent.exe", "lghub.exe"];
+
 /// Usage page of the HID++ collections (vendor defined).
 pub const HIDPP_USAGE_PAGE: u16 = 0xFF00;
 

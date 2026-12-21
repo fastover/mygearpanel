@@ -4,20 +4,32 @@
 
 ## Tested
 
-These models were used with OmniGear on real hardware. The table is
-generated from `MODELS` in `crates/omnigear-logitech/src/models.rs`; a test
-fails when the two differ. After changing `MODELS`, regenerate it with
-`OMNIGEAR_BLESS=1 cargo test -p omnigear-logitech --test devices_doc` and
+These models were used with OmniGear on real hardware. Each vendor table is
+generated from `MODELS` in its driver crate; a test fails when the two differ.
+After changing a vendor's `MODELS`, regenerate its table with
+`OMNIGEAR_BLESS=1 cargo test -p omnigear-<vendor> --test devices_doc` and
 commit the file.
 
-<!-- devices:start -->
+### Logitech
+
+<!-- devices:logitech:start -->
 | Model | Kind | Connections | Settings |
 | ----- | ---- | ----------- | -------- |
 | PRO X SUPERLIGHT 2 | mouse | wireless through a receiver (wireless PID `0x40A9`); cable (USB `046D:C09B`) | DPI (X and Y), polling rate, lift-off distance, battery |
-<!-- devices:end -->
+<!-- devices:logitech:end -->
 
 How to read and change these settings: [CLI.md](CLI.md). The protocol
 behind them: [protocols/logitech.md](protocols/logitech.md).
+
+### SteelSeries
+
+<!-- devices:steelseries:start -->
+| Model | Kind | Connections | Settings |
+| ----- | ---- | ----------- | -------- |
+| Apex Pro | keyboard | cable (USB `1038:1610`) | OLED live stats (128x40) |
+<!-- devices:steelseries:end -->
+
+The protocol behind it: [protocols/steelseries.md](protocols/steelseries.md).
 
 ## Untested
 
@@ -31,5 +43,5 @@ Older Logitech mice that have the earlier DPI and report rate features
 (`0x2201` and `0x8060`) do not work yet: the driver does not know those
 features.
 
-Keyboards and headsets are not supported yet. To add a device, see
+Headsets are not supported yet. To add a device, see
 [ADDING_A_DEVICE.md](ADDING_A_DEVICE.md).

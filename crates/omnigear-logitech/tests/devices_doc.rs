@@ -13,8 +13,8 @@ use std::path::Path;
 use omnigear_core::DeviceKind;
 use omnigear_logitech::{MODELS, Model};
 
-const START: &str = "<!-- devices:start -->";
-const END: &str = "<!-- devices:end -->";
+const START: &str = "<!-- devices:logitech:start -->";
+const END: &str = "<!-- devices:logitech:end -->";
 /// What every Logitech mouse of this driver can do (the same for all rows).
 const SETTINGS: &str = "DPI (X and Y), polling rate, lift-off distance, battery";
 
@@ -99,8 +99,11 @@ fn render_lists_only_tested_models() {
 
 #[test]
 fn with_table_without_a_marker_is_none() {
-    let no_end = with_table("intro\n<!-- devices:start -->\nold rows\n", "table\n");
-    let no_start = with_table("intro\n<!-- devices:end -->\n", "table\n");
+    let no_end = with_table(
+        "intro\n<!-- devices:logitech:start -->\nold rows\n",
+        "table\n",
+    );
+    let no_start = with_table("intro\n<!-- devices:logitech:end -->\n", "table\n");
 
     assert_eq!(no_end, None);
     assert_eq!(no_start, None);
@@ -108,12 +111,13 @@ fn with_table_without_a_marker_is_none() {
 
 #[test]
 fn with_table_keeps_the_text_around_the_markers() {
-    let text = "intro\n<!-- devices:start -->\nold\n<!-- devices:end -->\noutro\n";
+    let text =
+        "intro\n<!-- devices:logitech:start -->\nold\n<!-- devices:logitech:end -->\noutro\n";
 
     let result = with_table(text, "new\n");
 
     assert_eq!(
         result.as_deref(),
-        Some("intro\n<!-- devices:start -->\nnew\n<!-- devices:end -->\noutro\n")
+        Some("intro\n<!-- devices:logitech:start -->\nnew\n<!-- devices:logitech:end -->\noutro\n")
     );
 }

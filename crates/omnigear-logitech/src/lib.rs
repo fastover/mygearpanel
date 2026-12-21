@@ -13,8 +13,8 @@ mod protocol;
 pub use discovery::{find_mice, find_mice_except, find_mice_noting};
 pub use driver::LogitechMouse;
 pub use models::{
-    HIDPP_LONG_USAGE, HIDPP_USAGE_PAGE, MODELS, Model, UNTESTED_MOUSE, VENDOR_ID,
-    is_hidpp_long_collection, model_for,
+    HIDPP_LONG_USAGE, HIDPP_USAGE_PAGE, MODELS, Model, UNTESTED_MOUSE, VENDOR_APP_PROCESSES,
+    VENDOR_ID, is_hidpp_long_collection, model_for,
 };
 pub use protocol::{
     ADJUSTABLE_DPI_EXT, DEVICE_NAME, FEATURE_ROOT, FEATURE_SET, Notification, ONBOARD_PROFILES,

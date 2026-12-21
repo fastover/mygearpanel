@@ -7,10 +7,16 @@
 #![forbid(unsafe_code)]
 
 use omnigear_core::{Connection, Device};
-/// The USB vendor ID of Logitech, so far the only vendor whose devices are
-/// found; a program that watches for arrivals watches for this one.
+/// The USB vendor ID of Logitech.
 #[cfg(windows)]
 pub use omnigear_logitech::VENDOR_ID as LOGITECH_VENDOR_ID;
+/// The USB vendor ID of SteelSeries.
+#[cfg(windows)]
+pub use omnigear_steelseries::VENDOR_ID as STEELSERIES_VENDOR_ID;
+
+/// Every USB vendor ID whose devices OmniGear discovers.
+#[cfg(windows)]
+pub const SUPPORTED_VENDOR_IDS: &[u16] = &[LOGITECH_VENDOR_ID, STEELSERIES_VENDOR_ID];
 
 #[cfg(windows)]
 mod hid;
@@ -87,7 +93,9 @@ fn found_devices(
     skip: &dyn Fn(u16, u16) -> bool,
     note: &mut dyn FnMut(String),
 ) -> Vec<Box<dyn Device + Send>> {
-    hid::logitech_devices(skip, note)
+    let mut devices = hid::logitech_devices(skip, note);
+    devices.extend(hid::steelseries_devices(skip, note));
+    devices
 }
 
 /// Finds nothing: only Windows is supported for now.

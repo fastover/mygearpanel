@@ -4,7 +4,10 @@ use std::fmt::Display;
 
 use omnigear_core::{Device, Error};
 use omnigear_logitech::{VENDOR_ID, find_mice_noting, is_hidpp_long_collection};
-use omnigear_win::{HidInterfaceTransport, hid_devices};
+use omnigear_steelseries::{
+    VENDOR_ID as STEELSERIES_VENDOR_ID, find_keyboards_noting, is_oled_collection,
+};
+use omnigear_win::{HidInterfaceTransport, HidTransport, hid_devices};
 
 /// Returns the Logitech HID++ mice behind every Logitech interface, except
 /// those `skip` names (vendor and product ID); `note` gets a line for
@@ -43,7 +46,7 @@ pub(crate) fn logitech_devices(
             .collect();
         let open = || {
             HidInterfaceTransport::open(&long.path, &others)
-                .map_err(|error| open_failure(long.product_id, &error))
+                .map_err(|error| open_failure(VENDOR_ID, long.product_id, &error))
         };
         let mice = find_mice_noting(
             long.product_id,
@@ -58,12 +61,47 @@ pub(crate) fn logitech_devices(
     devices
 }
 
-/// Returns the error for an interface of product `product_id` that cannot
+/// Returns the SteelSeries keyboards behind every matching vendor collection,
+/// except those `skip` names (vendor and product ID); `note` gets a line for
+/// every probe step that failed.
+pub(crate) fn steelseries_devices(
+    skip: &dyn Fn(u16, u16) -> bool,
+    note: &mut dyn FnMut(String),
+) -> Vec<Box<dyn Device + Send>> {
+    let Ok(collections) = hid_devices() else {
+        return Vec::new();
+    };
+    let mut devices: Vec<Box<dyn Device + Send>> = Vec::new();
+    for collection in collections.iter().filter(|collection| {
+        is_oled_collection(
+            collection.vendor_id,
+            collection.usage_page,
+            collection.usage,
+        )
+    }) {
+        let open = || {
+            HidTransport::open(&collection.path)
+                .map_err(|error| open_failure(STEELSERIES_VENDOR_ID, collection.product_id, &error))
+        };
+        let keyboards = find_keyboards_noting(
+            collection.product_id,
+            open,
+            |product_id| skip(STEELSERIES_VENDOR_ID, product_id),
+            &mut *note,
+        );
+        for keyboard in keyboards {
+            devices.push(Box::new(keyboard));
+        }
+    }
+    devices
+}
+
+/// Returns the error for an interface of `vendor_id:product_id` that cannot
 /// be opened. It names the vendor and product, not the path: the path holds
 /// the Windows instance ID of the unit, and the text may end up in a log.
-fn open_failure(product_id: u16, error: &dyn Display) -> Error {
+fn open_failure(vendor_id: u16, product_id: u16, error: &dyn Display) -> Error {
     Error::Transport {
-        message: format!("cannot open {VENDOR_ID:04x}:{product_id:04x}: {error}"),
+        message: format!("cannot open {vendor_id:04x}:{product_id:04x}: {error}"),
     }
 }
 
@@ -73,7 +111,7 @@ mod tests {
 
     #[test]
     fn open_failure_names_the_product_not_the_path() {
-        let error = open_failure(0xc547, &"access denied");
+        let error = open_failure(VENDOR_ID, 0xc547, &"access denied");
 
         let text = error.to_string();
         assert!(text.contains("046d:c547"), "{text}");
