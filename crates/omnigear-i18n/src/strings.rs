@@ -48,6 +48,10 @@ pub struct Strings {
     /// Battery level of a device, in the sidebar and under its title, with
     /// whether it charges: "85%" or "85%, charging".
     pub battery_level: fn(u8, bool) -> String,
+    /// Battery line of a device that is not connected, in the widget's
+    /// tooltip and the tray icon's tooltip, with its name and the last
+    /// level: "PRO X SUPERLIGHT 2: not connected, last 85%".
+    pub battery_not_connected: fn(&str, u8) -> String,
     /// Switch that sets the sensitivity of each axis on its own: "Separate
     /// X and Y".
     pub dpi_separate_xy: &'static str,

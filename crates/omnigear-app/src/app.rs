@@ -5,7 +5,7 @@
 //! thread). [`view`] describes the screen; it only composes widgets of
 //! `omnigear_ui::widget`. Neither touches the OS, so both are unit tested.
 
-use omnigear_core::{DeviceInfo, DeviceKind, Dpi, Setting, SettingKind};
+use omnigear_core::{Battery, DeviceInfo, DeviceKind, Dpi, Setting, SettingKind};
 use omnigear_i18n::{Language, Strings};
 use omnigear_ui::shell::{MenuItem, ShellState, TaskbarWidget, TrayLine, WidgetId};
 use omnigear_ui::widget::{
@@ -369,16 +369,12 @@ pub fn shell_state(model: &Model) -> ShellState<Msg> {
         // From the device, not its place in the list: a click that was on
         // its way when another device went away still opens the right one.
         let id: WidgetId = view.key.as_u32();
-        let text = battery_line(view, battery.percent);
+        let text = battery_line(view, battery.percent, strings);
         let shown = model.preferences.show_on_taskbar(view.key);
         if shown {
             widgets.push(TaskbarWidget {
                 id,
-                badge: BatteryBadge::new(
-                    device_glyph(view.info.kind),
-                    battery.percent,
-                    battery.charging,
-                ),
+                badge: battery_badge(view, battery),
                 tooltip: text.clone(),
                 on_click: Msg::OpenDevice(view.key),
             });
@@ -427,9 +423,29 @@ fn open_device(model: &mut Model, device: DeviceKey) -> Effect {
 }
 
 /// Returns the name of `view` with its battery `percent`, e.g. "PRO X
-/// SUPERLIGHT 2 85%".
-fn battery_line(view: &DeviceView, percent: u8) -> String {
+/// SUPERLIGHT 2 85%", or, for a device that is not connected, what it said
+/// last.
+fn battery_line(view: &DeviceView, percent: u8, strings: &Strings) -> String {
+    if view.connection.is_none() {
+        return (strings.battery_not_connected)(&view.info.name, percent);
+    }
+    battery_line_plain(view, percent)
+}
+
+/// Returns the name of `view` with its battery `percent`, e.g. "PRO X
+/// SUPERLIGHT 2 85%", whether it is connected or not.
+fn battery_line_plain(view: &DeviceView, percent: u8) -> String {
     format!("{} {percent}%", view.info.name)
+}
+
+/// Returns the badge of `view`; a device that is not connected shows its
+/// last level, never as charging.
+fn battery_badge(view: &DeviceView, battery: Battery) -> BatteryBadge {
+    let glyph = device_glyph(view.info.kind);
+    if view.connection.is_none() {
+        return BatteryBadge::not_connected(glyph, battery.percent);
+    }
+    BatteryBadge::new(glyph, battery.percent, battery.charging)
 }
 
 /// Describes the page of `model`.
@@ -505,7 +521,7 @@ fn devices_changed(model: &mut Model, views: Vec<DeviceView>) -> Effect {
         .check(&views)
         .into_iter()
         .filter_map(|key| views.iter().find(|view| view.key == key))
-        .filter_map(|view| Some(battery_line(view, view.battery?.percent)))
+        .filter_map(|view| Some(battery_line_plain(view, view.battery?.percent)))
         .collect();
     model.device_views = views;
     if model.selected_tab >= selected_device_tab_count(model) {
@@ -2279,6 +2295,48 @@ mod tests {
     }
 
     #[test]
+    fn shell_state_of_a_device_not_connected_shows_its_last_battery() {
+        for (language, expected) in [
+            (Language::English, "Mouse: not connected, last 85%"),
+            (Language::Polish, "Mouse: brak połączenia, ostatnio 85%"),
+        ] {
+            let connected = battery_mouse("Mouse", 1, Some(85));
+            let mut off = connected.clone();
+            off.connection = None;
+            let never_seen = {
+                let mut view = battery_mouse("Unseen", 2, None);
+                view.connection = None;
+                view
+            };
+            let mut model = Model {
+                language,
+                ..Model::default()
+            };
+            update(&mut model, Msg::DevicesChanged(vec![connected]));
+            let id = shell_state(&model).widgets[0].id;
+            update(&mut model, Msg::DevicesChanged(vec![off, never_seen]));
+
+            let state = shell_state(&model);
+
+            assert_eq!(state.widgets.len(), 1, "{state:?}");
+            let widget = &state.widgets[0];
+            assert_eq!(widget.id, id);
+            assert_eq!(
+                widget.badge,
+                BatteryBadge::not_connected(device_glyph(DeviceKind::Mouse), 85)
+            );
+            assert_eq!(widget.tooltip, expected);
+            assert_eq!(
+                state.tray_lines,
+                vec![TrayLine {
+                    widget: Some(id),
+                    text: expected.to_owned(),
+                }]
+            );
+        }
+    }
+
+    #[test]
     fn shell_state_keeps_sidebar_order() {
         let mut model = Model::default();
         update(
@@ -2469,6 +2527,28 @@ mod tests {
             }
         );
         assert_eq!(again, Effect::None);
+    }
+
+    #[test]
+    fn low_battery_notification_names_a_device_that_is_not_connected_plainly() {
+        let mut model = Model::default();
+        let strings = model.strings();
+        update(
+            &mut model,
+            Msg::DevicesChanged(vec![battery_mouse("A", 1, Some(50))]),
+        );
+        let mut low = battery_mouse("A", 1, Some(15));
+        low.connection = None;
+
+        let dropped = update(&mut model, Msg::DevicesChanged(vec![low]));
+
+        assert_eq!(
+            dropped,
+            Effect::Notify {
+                title: strings.low_battery_title.to_owned(),
+                body: "A 15%".to_owned(),
+            }
+        );
     }
 
     #[test]

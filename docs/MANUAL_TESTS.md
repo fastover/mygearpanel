@@ -44,13 +44,16 @@ says what you should see.
     changes.
 13. **Notification click.** Click the low-battery notification (check 8). The
     OmniGear window comes to the front.
-
 14. **Start with Windows.** Install a release build, then sign out and in. No
     window opens; the widgets (or the tray icon) appear and the mouse has its
     saved settings. Task Manager, Startup apps, lists OmniGear. Turn off "Start
     with Windows" in Settings: the entry disappears; turn it on: it returns.
     After an update the entry still works. Uninstalling removes it. A build
     started with `cargo run` never adds an entry.
+15. **Device not connected.** Switch the mouse off. Its widget stays in its
+    place, turns muted without a fill and keeps its last level. Its tooltip
+    says "Mouse: not connected, last 87%". Switch the mouse on: the widget is
+    as before.
 
 ## Results
 
@@ -74,3 +77,4 @@ desktop with a real mouse. "Not yet run" marks what is left.
 | 12 Widget tooltip | owner: OK; sandbox: OK in the current Windows style |
 | 13 Notification click | not yet run; maps to the tray icon's click (unit test) |
 | 14 Start with Windows | not yet run; see also #21 |
+| 15 Device not connected | owner: OK |
