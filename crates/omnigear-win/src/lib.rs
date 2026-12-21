@@ -72,6 +72,8 @@ mod taskbar;
 #[cfg(windows)]
 mod taskbar_watch;
 #[cfg(windows)]
+mod telemetry;
+#[cfg(windows)]
 mod text;
 #[cfg(windows)]
 mod tooltip;
@@ -100,6 +102,8 @@ pub use locale::user_language;
 pub use process::{ProcessWatch, any_process_running, is_process_running};
 #[cfg(windows)]
 pub use screenshot::render_to_png;
+#[cfg(windows)]
+pub use telemetry::{SystemTelemetry, TelemetryRequest, TelemetrySample};
 #[cfg(windows)]
 pub use wake::{WakeEvent, wait_for_any};
 #[cfg(windows)]
