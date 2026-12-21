@@ -9,6 +9,24 @@ imitate the reference file `crates/omnigear-core/src/setting.rs`.
 Adding support for a new device? Follow
 [docs/ADDING_A_DEVICE.md](docs/ADDING_A_DEVICE.md) step by step.
 
+## Stay light
+
+OmniGear exists because vendor suites are heavy. It runs all day, so it must
+cost next to nothing while nobody uses it. When a feature and lightness
+conflict, lightness wins or the owner decides.
+
+- **Idle means asleep.** Wait for an event (a device report, a Windows
+  notification, a command); never poll on a timer. A delay or a retry is fine
+  when an event started it and it ends by itself after a few steps.
+- **Pay only for what is used.** No work for a hidden window, an absent
+  device or a feature that is off.
+- **One small process.** No helper services, no web engine, no account, no
+  telemetry.
+- **Every dependency has a price.** Prefer a little code of our own to a big
+  crate. The size budget goes up only on purpose.
+- **Measure, don't guess.** A change to background work states its idle
+  wakeups before and after in the pull request.
+
 ## Workspace layout
 
 ```text

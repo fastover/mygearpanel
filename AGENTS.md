@@ -23,6 +23,8 @@ follows, and where to find the rest.
   numbers) may be used; they go in `docs/protocols/<vendor>.md` with sources.
 - Before using an external crate's API, check its current docs for the
   version in `Cargo.toml`; do not rely on memory.
+- OmniGear stays light. Before changing work in the background or adding a
+  dependency, read CONTRIBUTING.md "Stay light": no polling, and measure.
 - Never write firmware-related code.
 - No AI attribution anywhere: no `Co-Authored-By`, no "Generated with ..." in
   commits, PRs, code or docs. The one exception, chosen by the owner, is the
