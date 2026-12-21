@@ -110,6 +110,17 @@ impl omnigear_core::Transport for HidInterfaceTransport {
         }
     }
 
+    fn write_feature(&mut self, report: &[u8]) -> omnigear_core::Result<()> {
+        let lengths: Vec<usize> = self
+            .collections()
+            .map(|collection| collection.feature_report_length)
+            .collect();
+        match collection_for_length(&lengths, report.len()).checked_sub(1) {
+            Some(other) if other < self.others.len() => self.others[other].write_feature(report),
+            _ => self.written.write_feature(report),
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> omnigear_core::Result<usize> {
         if self.received.is_empty() {
             self.receive(timeout)?;

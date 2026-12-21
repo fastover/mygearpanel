@@ -35,8 +35,12 @@ COMMANDS:
                     set polling-rate 2000 (lift-off takes low, medium or
                     high, in lower case)
     hid list        List HID interfaces (developer tool, Windows only)
+    hid caps <VID:PID> <USAGE_PAGE[:USAGE]>
+                    Print the declared input, output and feature report lengths
     hid send <VID:PID> <USAGE_PAGE[:USAGE]> <HEX BYTES>
                     Write one report, print the reports read for 500 ms
+    hid feature <VID:PID> <USAGE_PAGE[:USAGE]> <HEX BYTES>
+                    Send one HID feature report to the chosen collection
 
 OPTIONS:
     -h, --help      Print this help
@@ -413,7 +417,15 @@ mod tests {
 
         assert_eq!(
             commands,
-            ["list", "get", "set", "hid list", "hid send"],
+            [
+                "list",
+                "get",
+                "set",
+                "hid list",
+                "hid caps",
+                "hid send",
+                "hid feature"
+            ],
             "the help's command lines changed"
         );
         for command in commands {
@@ -616,6 +628,18 @@ mod tests {
         assert!(matches!(run(["hid"], no_devices), Err(CliError::Usage(_))));
         assert!(matches!(
             run(["hid", "frob"], no_devices),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn run_hid_feature_and_caps_with_bad_arguments_are_usage_errors() {
+        assert!(matches!(
+            run(["hid", "feature", "1038:1610", "ffc0"], no_devices),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            run(["hid", "caps", "1038:1610"], no_devices),
             Err(CliError::Usage(_))
         ));
     }

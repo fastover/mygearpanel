@@ -29,7 +29,7 @@ mod setting;
 mod transport;
 
 pub use battery::Battery;
-pub use capabilities::{Capabilities, DpiRange, DpiSegment};
+pub use capabilities::{Capabilities, DpiRange, DpiSegment, OledSpec};
 pub use device::{Connection, Device, DeviceEvent, DeviceInfo, DeviceKind};
 pub use error::{Error, Result};
 pub use setting::{Dpi, LiftOff, PollingRate, Setting, SettingKind};

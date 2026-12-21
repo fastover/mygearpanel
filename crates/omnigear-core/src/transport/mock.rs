@@ -35,6 +35,7 @@ use crate::{Error, Result};
 #[derive(Debug, Default)]
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
+    written_features: Vec<Vec<u8>>,
     responses: VecDeque<Vec<u8>>,
 }
 
@@ -55,11 +56,22 @@ impl MockTransport {
     pub fn written(&self) -> &[Vec<u8>] {
         &self.written
     }
+
+    /// Returns all feature reports written so far, oldest first.
+    #[must_use]
+    pub fn written_features(&self) -> &[Vec<u8>] {
+        &self.written_features
+    }
 }
 
 impl Transport for MockTransport {
     fn write(&mut self, report: &[u8]) -> Result<()> {
         self.written.push(report.to_vec());
+        Ok(())
+    }
+
+    fn write_feature(&mut self, report: &[u8]) -> Result<()> {
+        self.written_features.push(report.to_vec());
         Ok(())
     }
 
@@ -120,6 +132,21 @@ mod tests {
         let result = transport.read(&mut buf, TIMEOUT);
 
         assert!(matches!(result, Err(Error::Transport { .. })));
+    }
+
+    #[test]
+    fn mock_feature_writes_are_recorded_separately_in_order() {
+        let mut transport = MockTransport::new();
+
+        transport.write(&[0x10]).unwrap();
+        transport.write_feature(&[0x61, 0x00]).unwrap();
+        transport.write_feature(&[0x61, 0xff]).unwrap();
+
+        assert_eq!(transport.written(), [vec![0x10]]);
+        assert_eq!(
+            transport.written_features(),
+            [vec![0x61, 0x00], vec![0x61, 0xff]]
+        );
     }
 
     #[test]

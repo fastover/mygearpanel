@@ -84,6 +84,7 @@ impl<T: Transport> Device for ExampleMouse<T> {
             lift_off: false,
             dpi_xy: false,
             battery: false,
+            oled: None,
         })
     }
 

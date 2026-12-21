@@ -136,6 +136,35 @@ pub trait Device {
         Vec::new()
     }
 
+    /// Sends a 1-bit monochrome bitmap to the device's OLED display.
+    ///
+    /// `pixels` is row-major, MSB-first (`1` = pixel on), of length
+    /// [`OledSpec::buffer_len`](crate::OledSpec::buffer_len). The driver
+    /// encodes it into the device's wire format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Protocol`](crate::Error::Protocol) if `pixels` has the
+    /// wrong length, or a transport error if the device has no OLED display or
+    /// sending fails.
+    fn write_oled(&mut self, _pixels: &[u8]) -> Result<()> {
+        Err(crate::Error::Transport {
+            message: "OLED display is not supported by this device".to_owned(),
+        })
+    }
+
+    /// Clears the device's OLED display.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport/protocol error if the device has no OLED display or
+    /// clearing fails.
+    fn clear_oled(&mut self) -> Result<()> {
+        Err(crate::Error::Transport {
+            message: "OLED display is not supported by this device".to_owned(),
+        })
+    }
+
     /// Tells whether the device holds its link open but is not connected to
     /// a mouse yet (a mouse that is paired and asleep). The caller must not
     /// talk to such a device, and [`DeviceEvent::Connected`] from it means

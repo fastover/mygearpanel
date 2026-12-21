@@ -24,17 +24,19 @@ const HID_READ_WINDOW: std::time::Duration = std::time::Duration::from_millis(50
 /// Largest report `hid send` reads (HID++ long reports are 20 bytes).
 const HID_READ_BUFFER: usize = 64;
 
-/// Runs `hid <list|send>`; `args` are the words after `hid`.
+/// Runs `hid <list|caps|send|feature>`; `args` are the words after `hid`.
 pub(crate) fn hid(args: &[String]) -> Result<String, CliError> {
     match args.first().map(String::as_str) {
         Some("list") => {
             no_extra(&args[1..])?;
             Ok(format_hid_list(&interfaces()?))
         }
+        Some("caps") => hid_caps(&args[1..]),
         Some("send") => hid_send(&args[1..]),
+        Some("feature") => hid_feature(&args[1..]),
         Some(other) => Err(CliError::Usage(format!("unknown hid command: {other}"))),
         None => Err(CliError::Usage(
-            "hid needs a command: list or send".to_owned(),
+            "hid needs a command: list, caps, send or feature".to_owned(),
         )),
     }
 }
@@ -61,6 +63,61 @@ fn interfaces() -> Result<Vec<HidInterface>, CliError> {
             path: device.path,
         })
         .collect())
+}
+
+/// `hid caps <VID:PID> <usage_page[:usage]>`: opens the collection read-only
+/// and prints its declared input, output and feature report lengths in bytes.
+fn hid_caps(args: &[String]) -> Result<String, CliError> {
+    let [ids, page] = args else {
+        return Err(CliError::Usage(
+            "usage: hid caps <VID:PID> <USAGE_PAGE[:USAGE]>".to_owned(),
+        ));
+    };
+    let (vendor_id, product_id) = parse_vid_pid(ids)?;
+    let (usage_page, usage) = parse_usage(page)?;
+
+    let all = interfaces()?;
+    let interface = find_interface(&all, vendor_id, product_id, usage_page, usage)?;
+    let transport = omnigear_win::HidTransport::open(&interface.path)
+        .map_err(|err| CliError::Failed(format!("cannot open {}: {err}", interface.path)))?;
+
+    Ok(format!(
+        "using {}\ninput={} output={} feature={}",
+        interface.path,
+        transport.input_report_length(),
+        transport.output_report_length(),
+        transport.feature_report_length(),
+    ))
+}
+
+/// `hid feature <VID:PID> <usage_page[:usage]> <hex bytes>`: sends one HID
+/// feature report to the chosen collection.
+fn hid_feature(args: &[String]) -> Result<String, CliError> {
+    use omnigear_core::Transport;
+
+    let [ids, page, bytes @ ..] = args else {
+        return Err(CliError::Usage(
+            "usage: hid feature <VID:PID> <USAGE_PAGE[:USAGE]> <HEX BYTES>".to_owned(),
+        ));
+    };
+    let (vendor_id, product_id) = parse_vid_pid(ids)?;
+    let (usage_page, usage) = parse_usage(page)?;
+    let report = parse_hex_bytes(&bytes.join(" "))?;
+
+    let all = interfaces()?;
+    let interface = find_interface(&all, vendor_id, product_id, usage_page, usage)?;
+    let mut transport = omnigear_win::HidTransport::open(&interface.path)
+        .map_err(|err| CliError::Failed(format!("cannot open {}: {err}", interface.path)))?;
+
+    transport
+        .write_feature(&report)
+        .map_err(|err| CliError::Failed(format!("feature write failed: {err}")))?;
+    Ok(format!(
+        "using {}\n> {} ({} bytes)",
+        interface.path,
+        format_hex(&report),
+        report.len(),
+    ))
 }
 
 /// `hid send <VID:PID> <usage_page[:usage]> <hex bytes>`: writes one report
