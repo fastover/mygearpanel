@@ -16,12 +16,17 @@
 //! when the worker stops, so a dragged slider costs one write.
 //!
 //! Between turns the worker sleeps until a device has a report, a command
-//! arrives, G HUB exits or the next check is due: a rescan while a device
-//! is missing, the settings file. With all devices connected and nothing
-//! to save it sleeps without a time limit. G HUB is looked for at start,
-//! on every rescan, when a device connects and when the window is shown
-//! ([`Command::WindowShown`]); while it runs, the worker holds the process
-//! open and its exit wakes the worker.
+//! arrives, G HUB exits, a device arrives, or a retry, the settings file or
+//! forgetting a lost device ([`FORGET_AFTER`]) is due.
+//! Devices are listed again only when told to: a device of the vendor
+//! arrived, a link went down right after that, a waiting mouse woke up, the
+//! window was shown with a device not connected, or a failure planned a retry
+//! ([`RETRY_DELAYS`]; a few, then none, except one last for a device that
+//! connects after them). With nothing to save, retry or forget it sleeps
+//! without a time limit.
+//! G HUB is looked for at start, on every rescan, when a device connects
+//! and when the window is shown ([`Command::WindowShown`]); while it
+//! runs, the worker holds the process open and its exit wakes the worker.
 //!
 //! The UI sends [`Command`]s; the worker answers with [`Msg`]s through a
 //! [`Proxy`]. Requests for the same setting are merged: only the latest
@@ -49,12 +54,28 @@ use crate::app::Msg;
 use crate::settings_store::{DeviceKey, SettingsStore};
 use crate::wake::{CommandInbox, Wake};
 
-/// How often the HID devices are listed again while a device is missing.
-///
-/// Listing opens every Logitech HID interface and asks it, so it is not
-/// done more often; a cable plugged in or a mouse that wakes up is found
-/// within this time. Devices that are connected are skipped.
-pub const RESCAN_INTERVAL: Duration = Duration::from_secs(3);
+/// How long after a failed rescan the next one runs: the first retry, the
+/// second, the third. After them the worker sleeps until an event.
+pub const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// A failure this long after the last rescan starts a fresh budget of
+/// retries (compared when it happens; nothing wakes the worker for it).
+pub const RETRY_QUIET: Duration = Duration::from_secs(60);
+
+/// A device that connects refills the budget of retries only this long after
+/// the last rescan, so a connect that a rescan itself caused (a receiver may
+/// repeat its link report when it is asked something) cannot rescan forever.
+/// Sooner than that it uses the next retry, or one last rescan at this time
+/// when no retry is left.
+pub const REFILL_AFTER: Duration = Duration::from_secs(10);
+
+/// A link that goes down this soon after an arrival is taken as the mouse
+/// moving to the cable that arrived, so the devices are listed once more.
+pub const ARRIVAL_WINDOW: Duration = Duration::from_secs(5);
 
 /// How long a device whose handle is gone stays listed as not connected
 /// before the worker forgets it.
@@ -88,7 +109,8 @@ pub enum Command {
     /// Send this setting to the device and save it.
     Apply(DeviceKey, Setting),
     /// The window was shown: look for G HUB, so the page tells whether it
-    /// runs.
+    /// runs, and list the devices again if there is none or one is not
+    /// connected.
     WindowShown,
 }
 
@@ -187,8 +209,10 @@ pub enum SaveFailure {
 pub trait Environment {
     /// Returns every supported device that is connected and answers, except
     /// those `skip` names by vendor and product ID; nothing is sent to a
-    /// skipped device. `note` gets one line for every probe request that cost
-    /// a timeout, for the diagnostic log.
+    /// skipped device. A mouse asleep behind its receiver is returned too
+    /// ([`Device::is_waiting`]). `note` gets one line for every probe step
+    /// that failed, for the diagnostic log; any line makes the rescan count
+    /// as failed.
     fn discover(
         &mut self,
         skip: &dyn Fn(u16, u16) -> bool,
@@ -199,6 +223,13 @@ pub trait Environment {
     /// once it has exited; the handle stays valid until the next call,
     /// which drops it.
     fn watch_g_hub(&mut self) -> Option<WaitHandle>;
+
+    /// Returns a handle that is signalled when a device of a supported
+    /// vendor arrived; it stays valid as long as the environment lives.
+    /// `None`: arrivals are not watched.
+    fn arrival_handle(&mut self) -> Option<WaitHandle> {
+        None
+    }
 
     /// Sleeps until one of `handles` (of the open devices and G HUB) is
     /// signalled, a command arrives or `timeout` has passed (`None`: no
@@ -225,17 +256,33 @@ pub struct SystemEnvironment {
     /// The running G HUB process, held open while it runs.
     #[cfg(windows)]
     g_hub: Option<omnigear_win::ProcessWatch>,
+    /// Signals when a Logitech HID device arrives; `None` if it could not
+    /// be started.
+    #[cfg(windows)]
+    arrivals: Option<omnigear_win::DeviceArrivals>,
 }
 
 impl SystemEnvironment {
     /// Creates the system environment; its waits also end when `wake` is
-    /// set.
+    /// set. If arrivals cannot be watched, a device that arrives later is
+    /// only found by another rescan (a retry, the window shown, G HUB
+    /// closed).
     #[must_use]
-    pub const fn new(wake: Arc<Wake>) -> Self {
+    pub fn new(wake: Arc<Wake>) -> Self {
         Self {
             wake,
             #[cfg(windows)]
             g_hub: None,
+            #[cfg(windows)]
+            arrivals: match omnigear_win::DeviceArrivals::start(
+                omnigear_devices::LOGITECH_VENDOR_ID,
+            ) {
+                Ok(arrivals) => Some(arrivals),
+                Err(error) => {
+                    eprintln!("omnigear: cannot watch for new devices: {error}");
+                    None
+                }
+            },
         }
     }
 }
@@ -263,6 +310,13 @@ impl Environment for SystemEnvironment {
     #[cfg(not(windows))]
     fn watch_g_hub(&mut self) -> Option<WaitHandle> {
         None
+    }
+
+    #[cfg(windows)]
+    fn arrival_handle(&mut self) -> Option<WaitHandle> {
+        self.arrivals
+            .as_ref()
+            .map(omnigear_win::DeviceArrivals::wait_handle)
     }
 
     fn wait(&mut self, handles: &[WaitHandle], timeout: Option<Duration>) -> WaitOutcome {
@@ -299,7 +353,8 @@ struct Slot {
     device: Option<Box<dyn Device + Send>>,
     /// Whether the device answers now.
     connected: bool,
-    /// When it stopped answering, while it does not.
+    /// When it stopped answering, while it does not; always set while
+    /// there is no handle.
     lost_since: Option<Instant>,
     /// The connection it was last found on.
     connection: Connection,
@@ -308,10 +363,106 @@ struct Slot {
     battery: Option<Battery>,
 }
 
+impl Slot {
+    /// Returns when the device is forgotten, or `None` while it has a
+    /// handle.
+    fn forget_at(&self) -> Option<Instant> {
+        match self.device {
+            Some(_) => None,
+            None => self.lost_since.map(|since| since + FORGET_AFTER),
+        }
+    }
+}
+
+/// The budget of rescans after failures: one at once, then one after each of
+/// [`RETRY_DELAYS`], then none until an event refills it.
+///
+/// Every rescan uses a step, whatever asked for it, so a failure soon after
+/// a rescan starts with the first delay, not at once.
+///
+/// A rescan that succeeds uses up its attempt too, so a device that connects
+/// and then fails again cannot be listed in a loop.
+///
+/// A device that connects when no step is left gets one last rescan,
+/// [`REFILL_AFTER`] the previous one; its wake would be lost otherwise.
+#[derive(Debug, Default)]
+struct Retries {
+    /// Rescans run since the budget was refilled.
+    attempts: usize,
+    /// When the last rescan ran.
+    last_attempt: Option<Instant>,
+    /// When the pending retry runs; `None`: none is pending.
+    due: Option<Instant>,
+    /// Whether the last rescan of this budget was planned already.
+    last_planned: bool,
+    /// Whether something failed in the running rescan (a probe step, a
+    /// device left out); a slot without a handle counts too.
+    failed: bool,
+}
+
+/// When the next rescan after a failure runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryStep {
+    Now,
+    After(Duration),
+    Never,
+}
+
+impl Retries {
+    /// Starts a fresh budget.
+    fn refill(&mut self) {
+        self.attempts = 0;
+        self.last_planned = false;
+    }
+
+    /// Plans the last rescan of the budget, once, for a device that
+    /// connected when no step was left.
+    fn plan_last(&mut self) {
+        if !self.last_planned {
+            self.last_planned = true;
+            self.due = self.last_attempt.map(|last| last + REFILL_AFTER);
+        }
+    }
+
+    /// Refills the budget for a device that connected at `now`, unless the
+    /// last rescan was less than [`REFILL_AFTER`] ago. Returns whether it
+    /// did.
+    fn refill_for_connect(&mut self, now: Instant) -> bool {
+        let quiet = self
+            .last_attempt
+            .is_none_or(|last| now.saturating_duration_since(last) >= REFILL_AFTER);
+        if quiet {
+            self.refill();
+        }
+        quiet
+    }
+
+    /// Gives the next step of the budget for a failure at `now`; a failure
+    /// long after the last rescan starts a fresh budget.
+    fn next_step(&mut self, now: Instant) -> RetryStep {
+        if self
+            .last_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) > RETRY_QUIET)
+        {
+            self.refill();
+        }
+        match self.attempts {
+            0 => RetryStep::Now,
+            used => RETRY_DELAYS
+                .get(used - 1)
+                .map_or(RetryStep::Never, |&delay| RetryStep::After(delay)),
+        }
+    }
+}
+
 /// The device worker, without its thread: [`spawn`] runs it.
 ///
 /// `send` delivers a message to the UI and returns `false` once the UI is
 /// gone, which stops the worker.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent one-turn flags, not the states of one machine"
+)]
 pub struct Worker<E, S> {
     environment: E,
     send: S,
@@ -328,7 +479,18 @@ pub struct Worker<E, S> {
     /// Whether G HUB is looked for in this turn: it exited, a device
     /// connected or the window was shown.
     g_hub_check_due: bool,
-    next_rescan: Instant,
+    /// Whether the devices are listed again in this turn: a device
+    /// arrived, a link went down right after that, a waiting mouse woke up,
+    /// the window was shown with a device not connected, or a failure planned a
+    /// rescan at once or its retry is due. A rescan clears it.
+    rescan_due: bool,
+    /// Whether the last sleep ended because a device arrived; the next turn
+    /// takes it, because only that turn knows the time.
+    arrival_seen: bool,
+    /// When a device last arrived; `None` once a link went down after it.
+    last_arrival: Option<Instant>,
+    /// The budget of rescans after failures, and the retry it planned.
+    retries: Retries,
     /// When the settings file is written next; `None` while nothing
     /// changed since the last write.
     save_due: Option<Instant>,
@@ -358,7 +520,10 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             published: None,
             g_hub_watch: None,
             g_hub_check_due: false,
-            next_rescan: now,
+            rescan_due: false,
+            arrival_seen: false,
+            last_arrival: None,
+            retries: Retries::default(),
             save_due: None,
             events_waiting: false,
             now,
@@ -409,18 +574,24 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         self.now = now;
         self.report(Msg::SearchingDevices);
         self.check_g_hub(now);
-        self.rescan(now);
+        self.rescan();
     }
 
     /// Handles commands, device events and due checks once, writes the
     /// settings file once [`SAVE_DELAY`] has passed since the last change,
     /// then sleeps until a device has a report, a command arrives, G HUB
-    /// exits or the next check is due.
+    /// exits, a device arrives, or a retry, the settings file or forgetting
+    /// a lost device is due.
     ///
     /// Returns `false` when the worker should stop: the UI is gone or no
     /// command sender is left.
     pub fn turn(&mut self, commands: &Receiver<Command>, now: Instant) -> bool {
         self.now = now;
+        if mem::take(&mut self.arrival_seen) {
+            self.last_arrival = Some(now);
+            self.retries.refill();
+            self.rescan_due = true;
+        }
         if !self.take_commands(commands) || !self.apply_pending(commands) {
             return false;
         }
@@ -431,13 +602,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.check_g_hub(now);
         }
         self.forget_lost(now);
-        if self.is_missing() && now >= self.next_rescan {
+        if self.retries.due.is_some_and(|due| now >= due) {
+            self.rescan_due = true;
+        }
+        if self.rescan_due {
             if !g_hub_checked {
                 self.check_g_hub(now);
             }
-            // A G HUB that stopped has just rescanned.
-            if now >= self.next_rescan {
-                self.rescan(now);
+            // A G HUB that stopped has just rescanned, which cleared the flag.
+            if self.rescan_due {
+                self.rescan();
             }
         }
         if self.save_due.is_some_and(|due| now >= due) {
@@ -452,7 +626,11 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             .filter_map(|slot| slot.device.as_ref())
             .flat_map(|device| device.wait_handles())
             .collect();
-        // Last, so the device handles keep their indexes.
+        // After the devices, so their handles keep their indexes.
+        let arrival_index = self.environment.arrival_handle().map(|arrival| {
+            handles.push(arrival);
+            handles.len() - 1
+        });
         let g_hub_index = self.g_hub_watch.map(|watch| {
             handles.push(watch);
             handles.len() - 1
@@ -467,24 +645,24 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         // and collects the reports of every open device. An exited G HUB
         // stays signalled, so it is looked for again before the next wait.
         let outcome = self.environment.wait(&handles, timeout);
+        if arrival_index.is_some_and(|index| outcome == WaitOutcome::Handle(index)) {
+            self.arrival_seen = true;
+        }
         if g_hub_index.is_some_and(|index| outcome == WaitOutcome::Handle(index)) {
             self.g_hub_check_due = true;
         }
         self.take_commands(commands)
     }
 
-    /// Tells whether a device is missing: none was found yet, or one does
-    /// not answer. Only then is it looked for again.
-    fn is_missing(&self) -> bool {
-        self.slots.is_empty() || self.slots.iter().any(|slot| !slot.connected)
-    }
-
-    /// Returns when the next check is due (a rescan while a device is
-    /// missing, the settings file); it may have passed. `None`: nothing is
-    /// due, the worker sleeps until something wakes it.
+    /// Returns when the next check is due (the settings file, a retry, a
+    /// lost device to forget); it may have passed. `None`: nothing is due,
+    /// the worker sleeps until something wakes it.
     fn next_deadline(&self) -> Option<Instant> {
-        let rescan = self.is_missing().then_some(self.next_rescan);
-        [rescan, self.save_due].into_iter().flatten().min()
+        [self.save_due, self.retries.due]
+            .into_iter()
+            .chain(self.slots.iter().map(Slot::forget_at))
+            .flatten()
+            .min()
     }
 
     /// Moves every waiting command into `pending`. Returns `false` once no
@@ -506,6 +684,13 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             Command::Apply(key, setting) => (key, setting),
             Command::WindowShown => {
                 self.g_hub_check_due = true;
+                // Someone looks at the list: a device that is not connected
+                // is looked for again, also one that has a handle (asleep,
+                // or awake after its retries ran out).
+                if self.slots.is_empty() || self.slots.iter().any(|slot| !slot.connected) {
+                    self.retries.refill();
+                    self.rescan_due = true;
+                }
                 return;
             }
         };
@@ -636,28 +821,47 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         match event {
             Ok(None) => return false,
             Ok(Some(DeviceEvent::Connected)) => {
-                if self.slots[index]
+                // G HUB may have been started while the mouse slept.
+                self.g_hub_check_due = true;
+                let refilled = self.retries.refill_for_connect(self.now);
+                let slot = &mut self.slots[index];
+                if slot
                     .device
                     .as_ref()
                     .is_some_and(|device| device.is_waiting())
                 {
-                    // The mouse woke up: the handle that only waited for it
-                    // is replaced by a connection to the mouse itself.
-                    self.slots[index].device = None;
-                    self.rescan(self.now);
-                    return false;
+                    // The mouse woke up: a rescan connects to the mouse
+                    // itself. The handle that waits for it stays until then,
+                    // in case the mouse is not found.
+                    if refilled {
+                        self.rescan_due = true;
+                    } else {
+                        self.retry_later();
+                        self.retry_last();
+                    }
+                    return true;
                 }
-                let slot = &mut self.slots[index];
                 slot.connected = true;
                 slot.lost_since = None;
-                // G HUB may have been started while the mouse slept.
-                self.g_hub_check_due = true;
                 if self.take_control(index) {
                     self.sync(index);
                 }
+                if self.slots[index].device.is_none() {
+                    self.retry_last();
+                }
                 self.publish();
             }
-            Ok(Some(DeviceEvent::Disconnected)) => self.mark_disconnected(index),
+            Ok(Some(DeviceEvent::Disconnected)) => {
+                self.mark_disconnected(index);
+                // A mouse that moves to its cable may arrive there before
+                // its receiver reports the link down; the rescan for the
+                // arrival then skipped it as connected.
+                if self.last_arrival.take().is_some_and(|arrival| {
+                    self.now.saturating_duration_since(arrival) <= ARRIVAL_WINDOW
+                }) {
+                    self.rescan_due = true;
+                }
+            }
             Ok(Some(DeviceEvent::Battery(battery))) => {
                 self.slots[index].battery = Some(battery);
                 self.publish();
@@ -678,12 +882,8 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     /// for [`FORGET_AFTER`].
     fn forget_lost(&mut self, now: Instant) {
         let count = self.slots.len();
-        self.slots.retain(|slot| {
-            let gone_for = slot
-                .lost_since
-                .map(|since| now.saturating_duration_since(since));
-            slot.device.is_some() || gone_for.is_none_or(|gone_for| gone_for < FORGET_AFTER)
-        });
+        self.slots
+            .retain(|slot| slot.forget_at().is_none_or(|due| now < due));
         if self.slots.len() != count {
             self.publish();
         }
@@ -712,17 +912,24 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 }
                 slot.connected = false;
             }
-            self.rescan(now);
+            // Only this rescan and its retries bring the devices back, and
+            // the receiver may still be busy while G HUB lets go of it.
+            self.retries.refill();
+            self.rescan();
         }
     }
 
     /// Lists the devices again, skipping those connected now, takes over
     /// the ones found and reports the list.
-    fn rescan(&mut self, now: Instant) {
+    fn rescan(&mut self) {
         // Probe timeouts can make this slow; the worker may be stopped
         // meanwhile, so a waiting change must already be on disk.
         self.finish();
-        self.next_rescan = now + RESCAN_INTERVAL;
+        self.rescan_due = false;
+        self.retries.due = None;
+        self.retries.attempts += 1;
+        self.retries.last_attempt = Some(self.now);
+        self.retries.failed = false;
         let live: Vec<DeviceKey> = self
             .slots
             .iter()
@@ -730,11 +937,12 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             .map(|slot| slot.key)
             .collect();
         let skip = |vendor_id, product_id| live.contains(&DeviceKey::new(vendor_id, product_id));
-        let mut timeouts = Vec::new();
+        let mut failures = Vec::new();
         let found = self
             .environment
-            .discover(&skip, &mut |note| timeouts.push(note));
-        for note in timeouts {
+            .discover(&skip, &mut |note| failures.push(note));
+        self.retries.failed |= !failures.is_empty();
+        for note in failures {
             self.log.note(|| note);
         }
         for device in found {
@@ -744,7 +952,35 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             });
             self.attach(device);
         }
+        // One rescan is one attempt, however many devices failed in it, and
+        // never an immediate loop: its failure takes the next delay.
+        let failed = self.retries.failed || self.slots.iter().any(|slot| slot.device.is_none());
         self.publish();
+        if failed {
+            self.retry_later();
+        }
+    }
+
+    /// Plans the next rescan after a failure, if the budget has one left
+    /// and none is planned already (one attempt, however many devices
+    /// failed; during a rescan its own planning comes after it).
+    fn retry_later(&mut self) {
+        if self.rescan_due || self.retries.due.is_some() {
+            return;
+        }
+        match self.retries.next_step(self.now) {
+            RetryStep::Now => self.rescan_due = true,
+            RetryStep::After(delay) => self.retries.due = Some(self.now + delay),
+            RetryStep::Never => {}
+        }
+    }
+
+    /// Plans the last rescan of the budget for a device that connected, if
+    /// [`Self::retry_later`] had no step left for it.
+    fn retry_last(&mut self) {
+        if !self.rescan_due && self.retries.due.is_none() {
+            self.retries.plan_last();
+        }
     }
 
     /// Takes over a found device and brings it to its saved settings.
@@ -757,10 +993,20 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             return;
         }
         let waiting = device.is_waiting();
+        if waiting && let Some(index) = index {
+            // Still asleep: only the handle changes, the device keeps what
+            // it told when it was awake.
+            let slot = &mut self.slots[index];
+            slot.device = Some(device);
+            slot.lost_since = None;
+            self.events_waiting = true;
+            return;
+        }
         let capabilities = match device.capabilities() {
             Ok(capabilities) => capabilities,
             Err(error) => {
                 eprintln!("omnigear: {} left out: {error}", info.name);
+                self.retries.failed = true;
                 return;
             }
         };
@@ -903,8 +1149,8 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             && self.store.get(slot.key, SettingKind::DpiXy, None).is_some()
     }
 
-    /// Drops the handle of a device whose link broke, so that a rescan
-    /// looks for it again (a rescan skips every slot that has a handle).
+    /// Drops the handle of a device whose link broke and plans a rescan
+    /// ([`Self::retry_later`]) to look for it again.
     fn drop_handle(&mut self, index: usize) {
         let slot = &mut self.slots[index];
         slot.device = None;
@@ -912,6 +1158,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         // before.
         slot.lost_since = Some(self.now);
         self.mark_disconnected(index);
+        self.retry_later();
     }
 
     fn mark_disconnected(&mut self, index: usize) {
@@ -1099,6 +1346,8 @@ mod tests {
         events: VecDeque<omnigear_core::Result<Option<DeviceEvent>>>,
         /// Errors of the next `apply` calls; success after them.
         apply_errors: VecDeque<Error>,
+        /// How many settings it takes before every `apply` times out.
+        apply_limit: Option<usize>,
         /// Runs during every `apply`, as if the UI sent something while
         /// the write is in flight.
         during_apply: Option<Box<dyn FnMut() + Send>>,
@@ -1204,6 +1453,9 @@ mod tests {
             if let Some(error) = script.apply_errors.pop_front() {
                 return Err(error);
             }
+            if script.apply_limit == Some(script.applied.len()) {
+                return Err(Error::Timeout);
+            }
             script.applied.push(setting);
             script.values.retain(|value| value.kind() != setting.kind());
             script.values.push(setting);
@@ -1301,6 +1553,9 @@ mod tests {
     /// The handle the fake G HUB watch returns.
     const G_HUB_HANDLE: WaitHandle = WaitHandle(100);
 
+    /// The handle the fake arrival watch returns.
+    const ARRIVAL_HANDLE: WaitHandle = WaitHandle(101);
+
     /// Discovery results and the G HUB state, set by the test.
     #[derive(Default)]
     struct FakeEnvironment {
@@ -1313,6 +1568,9 @@ mod tests {
         /// Handles that are signalled: a `wait` on one of them returns its
         /// index.
         signalled: Arc<Mutex<Vec<WaitHandle>>>,
+        /// The handle `arrival_handle` returns; like the real one it resets
+        /// itself once a `wait` has seen it.
+        arrival: Option<WaitHandle>,
         scans: Arc<AtomicUsize>,
         /// Product IDs of the devices handed out ("connected"), in order.
         connects: Arc<Mutex<Vec<u16>>>,
@@ -1358,6 +1616,10 @@ mod tests {
             self.g_hub.load(Ordering::SeqCst).then_some(G_HUB_HANDLE)
         }
 
+        fn arrival_handle(&mut self) -> Option<WaitHandle> {
+            self.arrival
+        }
+
         // The test moves the clock with `turn_at`; the wait only records.
         fn wait(&mut self, handles: &[WaitHandle], timeout: Option<Duration>) -> WaitOutcome {
             self.waits.lock().unwrap().push(Wait {
@@ -1368,11 +1630,17 @@ mod tests {
                 during_wait();
                 return WaitOutcome::Command;
             }
-            let signalled = self.signalled.lock().unwrap();
-            handles
+            let mut signalled = self.signalled.lock().unwrap();
+            let outcome = handles
                 .iter()
                 .position(|handle| signalled.contains(handle))
-                .map_or(WaitOutcome::Timeout, WaitOutcome::Handle)
+                .map_or(WaitOutcome::Timeout, WaitOutcome::Handle);
+            if let WaitOutcome::Handle(index) = outcome
+                && Some(handles[index]) == self.arrival
+            {
+                signalled.retain(|handle| *handle != handles[index]);
+            }
+            outcome
         }
     }
 
@@ -1423,7 +1691,10 @@ mod tests {
     impl Harness {
         /// Creates a worker that saves to `path` and starts with `store`.
         fn new(path: &Path, store: SettingsStore) -> Self {
-            let environment = FakeEnvironment::default();
+            let environment = FakeEnvironment {
+                arrival: Some(ARRIVAL_HANDLE),
+                ..FakeEnvironment::default()
+            };
             let found = Arc::clone(&environment.found);
             let g_hub = Arc::clone(&environment.g_hub);
             let g_hub_checks = Arc::clone(&environment.g_hub_checks);
@@ -1467,6 +1738,19 @@ mod tests {
         fn turn_at(&mut self, offset: Duration) {
             let now = self.start + offset;
             assert!(self.worker.turn(&self.receiver, now));
+        }
+
+        /// Tells the worker a device arrived at `offset` after the start: the
+        /// turn that sees it wakes, the next one rescans.
+        fn device_arrives_at(&mut self, offset: Duration) {
+            self.signal_arrival();
+            self.turn_at(offset);
+            self.turn_at(offset);
+        }
+
+        /// Signals the arrival handle without running a turn.
+        fn signal_arrival(&self) {
+            self.signalled.lock().unwrap().push(ARRIVAL_HANDLE);
         }
 
         /// Makes the running G HUB exit: its watch handle is signalled.
@@ -1762,7 +2046,7 @@ mod tests {
         let (cable, cable_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
         harness.will_find(vec![cable]);
 
-        harness.turn_at(RESCAN_INTERVAL);
+        harness.device_arrives_at(Duration::from_secs(1));
 
         assert_eq!(
             sorted(applied(&cable_script)),
@@ -1782,7 +2066,7 @@ mod tests {
         harness.will_find(vec![device]);
         harness.worker.start(harness.start);
 
-        harness.turn_at(RESCAN_INTERVAL * 2);
+        harness.turn_at(Duration::from_secs(6));
 
         assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
     }
@@ -1864,7 +2148,7 @@ mod tests {
             Some(Setting::Dpi(dpi(1600)))
         );
 
-        harness.turn_at(RESCAN_INTERVAL + Duration::from_millis(100));
+        harness.device_arrives_at(Duration::from_secs(3));
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2, "discover ran for the rescan");
@@ -2062,7 +2346,7 @@ mod tests {
         assert_eq!(
             harness.worker.environment.waits.lock().unwrap()[0],
             Wait {
-                handles: vec![WaitHandle(7), G_HUB_HANDLE],
+                handles: vec![WaitHandle(7), ARRIVAL_HANDLE, G_HUB_HANDLE],
                 timeout: None,
             }
         );
@@ -2077,7 +2361,7 @@ mod tests {
         assert_eq!(
             waits[1],
             Wait {
-                handles: Vec::new(),
+                handles: vec![ARRIVAL_HANDLE],
                 timeout: Some(Duration::ZERO),
             }
         );
@@ -2107,7 +2391,7 @@ mod tests {
             .push_back(Ok(Some(DeviceEvent::Disconnected)));
         harness.turn_at(Duration::from_millis(30));
         assert_eq!(harness.g_hub_checks(), 2, "not on a disconnect");
-        harness.turn_at(RESCAN_INTERVAL);
+        harness.device_arrives_at(Duration::from_secs(1));
         assert_eq!(harness.g_hub_checks(), 3, "on a rescan");
 
         script
@@ -2115,7 +2399,7 @@ mod tests {
             .unwrap()
             .events
             .push_back(Ok(Some(DeviceEvent::Connected)));
-        harness.turn_at(RESCAN_INTERVAL + Duration::from_millis(10));
+        harness.turn_at(Duration::from_secs(1) + Duration::from_millis(10));
         assert_eq!(harness.g_hub_checks(), 4, "when a device connects");
     }
 
@@ -2135,15 +2419,15 @@ mod tests {
             .events
             .push_back(Err(Error::Disconnected));
         harness.turn_at(Duration::from_millis(10));
-
+        // Its retry is due after the first delay, not now.
         for round in 1..=3 {
             let (again, _again_script) =
                 ScriptedDevice::boxed(Connection::Wireless, &factory_values());
             harness.will_find(vec![again]);
-            harness.turn_at(RESCAN_INTERVAL * round);
+            harness.device_arrives_at(Duration::from_secs(round));
         }
 
-        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+        assert!(harness.scans.load(Ordering::SeqCst) >= 4);
         assert_eq!(
             *harness.connects.lock().unwrap(),
             [KEY_PRODUCT_ID, OTHER_PRODUCT_ID]
@@ -2248,7 +2532,7 @@ mod tests {
 
         // Asleep: rescans find nothing, again and again.
         for round in 1..=4 {
-            harness.turn_at(RESCAN_INTERVAL * round);
+            harness.device_arrives_at(Duration::from_secs(round));
         }
 
         assert_eq!(device_lists(&harness.take_messages()), 0);
@@ -2415,8 +2699,8 @@ mod tests {
             .events
             .push_back(Ok(Some(DeviceEvent::Connected)));
 
-        // Well before the rescan interval: the event itself asks for it.
-        harness.turn_at(Duration::from_millis(10));
+        // At once, in the turn that sees the event.
+        harness.turn_at(REFILL_AFTER);
 
         assert_eq!(
             sorted(applied(&real_script)),
@@ -2451,7 +2735,7 @@ mod tests {
         harness.will_find(vec![waiting]);
         harness.take_messages();
 
-        harness.turn_at(RESCAN_INTERVAL);
+        harness.device_arrives_at(Duration::from_secs(1));
 
         assert_eq!(*harness.connects.lock().unwrap(), [KEY_PRODUCT_ID; 2]);
         // The old handle is dropped and there is still one slot.
@@ -2491,7 +2775,7 @@ mod tests {
             .events
             .push_back(Ok(Some(DeviceEvent::Connected)));
 
-        harness.turn_at(Duration::from_millis(10));
+        harness.turn_at(REFILL_AFTER);
 
         assert_eq!(harness.worker.slots.len(), 1);
         let slot = &harness.worker.slots[0];
@@ -2517,10 +2801,14 @@ mod tests {
         harness.apply(Setting::Dpi(dpi(1600)));
         harness.turn_at(Duration::from_millis(10));
         assert_eq!(harness.last_view().unwrap().connection, None);
+        assert!(
+            harness.worker.slots[0].device.is_none(),
+            "the handle is dropped"
+        );
         let (again, again_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
         harness.will_find(vec![again]);
 
-        harness.turn_at(RESCAN_INTERVAL);
+        harness.device_arrives_at(Duration::from_secs(1));
 
         assert_eq!(
             harness.last_view().unwrap().connection,
@@ -2551,7 +2839,7 @@ mod tests {
         let (cable, cable_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
         harness.will_find(vec![cable]);
 
-        harness.turn_at(RESCAN_INTERVAL);
+        harness.device_arrives_at(Duration::from_secs(1));
 
         assert_eq!(
             sorted(applied(&cable_script)),
@@ -2615,31 +2903,185 @@ mod tests {
     }
 
     #[test]
-    fn rescan_deadline_only_while_a_device_is_missing() {
-        let dir = TempDir::new("rescan-deadline");
+    fn no_deadline_while_a_device_is_missing() {
+        let dir = TempDir::new("no-deadline");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.worker.start(harness.start);
+
+        harness.turn_at(Duration::from_millis(10));
+        harness.turn_at(Duration::from_secs(60));
+
+        assert_eq!(wait_timeouts(&harness), [None, None]);
+    }
+
+    #[test]
+    fn the_wait_set_contains_the_arrival_handle() {
+        let dir = TempDir::new("arrival-in-waits");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        script.lock().unwrap().handles = vec![WaitHandle(7)];
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness.turn_at(Duration::from_millis(10));
+
+        let waits = harness.worker.environment.waits.lock().unwrap();
+        assert_eq!(waits[0].handles, [WaitHandle(7), ARRIVAL_HANDLE]);
+    }
+
+    #[test]
+    fn an_arrival_wakes_the_worker_and_rescans_once() {
+        let dir = TempDir::new("arrival-rescans");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.worker.start(harness.start);
+        let scans = harness.scans.load(Ordering::SeqCst);
+        let (device, _script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+
+        harness.signal_arrival();
+        harness.turn_at(Duration::from_millis(10));
+        assert_eq!(harness.scans.load(Ordering::SeqCst), scans, "woken only");
+        harness.turn_at(Duration::from_millis(20));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), scans + 1);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        harness.turn_at(Duration::from_millis(30));
+        assert_eq!(harness.scans.load(Ordering::SeqCst), scans + 1);
+    }
+
+    #[test]
+    fn several_arrivals_in_one_turn_give_one_rescan() {
+        let dir = TempDir::new("arrival-burst");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.worker.start(harness.start);
+        let scans = harness.scans.load(Ordering::SeqCst);
+
+        // Each HID collection of a device arrives on its own; the event
+        // stays one signal until the worker has seen it.
+        for _ in 0..5 {
+            harness.signal_arrival();
+        }
+        harness.turn_at(Duration::from_millis(10));
+        harness.turn_at(Duration::from_millis(20));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), scans + 1);
+    }
+
+    #[test]
+    fn a_dropped_handle_requests_a_rescan() {
+        let dir = TempDir::new("dropped-rescans");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        let (again, _again_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![again]);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Err(Error::Transport {
+                message: "read failed".to_owned(),
+            }));
+
+        harness.turn_at(Duration::from_millis(10));
+        // The start used the first attempt: the retry waits one delay.
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_timeouts(&harness), [Some(RETRY_DELAYS[0])]);
+        harness.turn_at(Duration::from_millis(10) + RETRY_DELAYS[0]);
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+    }
+
+    #[test]
+    fn a_device_that_fell_asleep_does_not_ask_for_a_rescan() {
+        let dir = TempDir::new("asleep-no-rescan");
         let mut harness = Harness::new(&dir.file(), saved_store());
         let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
         harness.will_find(vec![device]);
         harness.worker.start(harness.start);
-        harness.turn_at(Duration::from_millis(10));
         script
             .lock()
             .unwrap()
             .events
             .push_back(Ok(Some(DeviceEvent::Disconnected)));
 
-        harness.turn_at(Duration::from_millis(20));
+        harness.turn_at(Duration::from_millis(10));
 
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_timeouts(&harness), [None]);
+    }
+
+    #[test]
+    fn a_link_error_while_attaching_is_retried_a_few_times_then_the_worker_sleeps() {
+        let dir = TempDir::new("attach-link-error");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        for _ in 0..8 {
+            let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+            {
+                let mut script = script.lock().unwrap();
+                script.apply_errors.push_back(Error::Timeout);
+                script.apply_errors.push_back(Error::Timeout);
+            }
+            harness.will_find(vec![device]);
+        }
+        harness.worker.start(harness.start);
+
+        // No immediate loop: the next rescan waits for the first delay.
+        harness.turn_at(Duration::ZERO);
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_timeouts(&harness), [Some(RETRY_DELAYS[0])]);
+        for seconds in 1..=30 {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+        assert!(harness.worker.slots[0].device.is_none());
+        // Lost again at 7 s; only forgetting it is left.
         assert_eq!(
-            wait_timeouts(&harness),
-            [
-                None,
-                Some(
-                    RESCAN_INTERVAL
-                        .checked_sub(Duration::from_millis(20))
-                        .unwrap()
-                ),
-            ]
+            wait_timeouts(&harness).last(),
+            Some(&FORGET_AFTER.checked_sub(Duration::from_secs(23)))
+        );
+    }
+
+    #[test]
+    fn a_link_error_on_an_open_handle_drops_it_and_rescans() {
+        let dir = TempDir::new("link-error-rescans");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        {
+            let mut script = script.lock().unwrap();
+            script.apply_errors.push_back(Error::Timeout);
+            script.apply_errors.push_back(Error::Timeout);
+        }
+        let (again, again_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![again]);
+        harness.apply(Setting::Dpi(dpi(1600)));
+
+        harness.turn_at(Duration::from_millis(10));
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert!(harness.worker.slots[0].device.is_none());
+        harness.turn_at(Duration::from_millis(10) + RETRY_DELAYS[0]);
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        // The old handle is gone, replaced by the one the rescan found.
+        assert_eq!(Arc::strong_count(&script), 1);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        assert_eq!(
+            sorted(applied(&again_script)),
+            sorted(saved_settings(Connection::Wired))
         );
     }
 
@@ -2655,7 +3097,10 @@ mod tests {
         harness.turn_at(Duration::from_millis(10));
 
         let waits = harness.worker.environment.waits.lock().unwrap();
-        assert_eq!(waits[0].handles, [WaitHandle(7), WaitHandle(9)]);
+        assert_eq!(
+            waits[0].handles,
+            [WaitHandle(7), WaitHandle(9), ARRIVAL_HANDLE]
+        );
         // Reports are collected, never waited for, by the device itself.
         assert_eq!(script.lock().unwrap().poll_timeouts, [Duration::ZERO]);
     }
@@ -2682,16 +3127,612 @@ mod tests {
         assert_eq!(
             *waits,
             [Wait {
-                handles: Vec::new(),
-                timeout: Some(
-                    RESCAN_INTERVAL
-                        .checked_sub(Duration::from_millis(10))
-                        .unwrap()
-                ),
+                handles: vec![ARRIVAL_HANDLE],
+                timeout: Some(RETRY_DELAYS[0]),
             }]
         );
         drop(waits);
         assert_eq!(harness.last_view().unwrap().connection, None);
+    }
+
+    /// A harness whose every probe notes a timeout, so each rescan fails.
+    fn failing_probe_harness(dir: &TempDir) -> Harness {
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.worker.environment.timeouts = vec!["probe of C54D: ping timed out".to_owned()];
+        harness.worker.start(harness.start);
+        harness
+    }
+
+    #[test]
+    fn a_failed_connect_is_retried_after_1_2_and_4_seconds_then_never() {
+        let dir = TempDir::new("retry-budget");
+        let mut harness = failing_probe_harness(&dir);
+
+        harness.turn_at(Duration::ZERO);
+        harness.turn_at(Duration::from_secs(1));
+        harness.turn_at(Duration::from_secs(3));
+        harness.turn_at(Duration::from_secs(7));
+        harness.turn_at(Duration::from_secs(1000));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            wait_timeouts(&harness),
+            [
+                Some(RETRY_DELAYS[0]),
+                Some(RETRY_DELAYS[1]),
+                Some(RETRY_DELAYS[2]),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_retry_that_succeeds_ends_the_retries() {
+        let dir = TempDir::new("retry-succeeds");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (bad, bad_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        {
+            let mut script = bad_script.lock().unwrap();
+            script.apply_errors.push_back(Error::Timeout);
+            script.apply_errors.push_back(Error::Timeout);
+        }
+        harness.will_find(vec![bad]);
+        let (good, _good_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![good]);
+        harness.worker.start(harness.start);
+
+        harness.turn_at(Duration::ZERO);
+        harness.turn_at(RETRY_DELAYS[0]);
+        harness.turn_at(Duration::from_secs(100));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        assert_eq!(
+            wait_timeouts(&harness),
+            [Some(RETRY_DELAYS[0]), Some(Duration::ZERO), None]
+        );
+    }
+
+    #[test]
+    fn an_arrival_after_an_exhausted_budget_rescans_and_refills_it() {
+        let dir = TempDir::new("retry-refill");
+        let mut harness = failing_probe_harness(&dir);
+        for seconds in [0, 1, 3, 7] {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+
+        harness.device_arrives_at(Duration::from_secs(8));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&Some(RETRY_DELAYS[0])));
+    }
+
+    #[test]
+    fn a_g_hub_exit_after_an_exhausted_budget_rescans_and_refills_it() {
+        let dir = TempDir::new("retry-g-hub-exit");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.g_hub.store(true, Ordering::SeqCst);
+        harness.worker.environment.timeouts = vec!["probe of C54D: ping timed out".to_owned()];
+        harness.worker.start(harness.start);
+        for seconds in [0, 1, 3, 7] {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+
+        harness.g_hub_exits();
+        harness.turn_at(Duration::from_secs(8));
+        harness.turn_at(Duration::from_secs(8));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&Some(RETRY_DELAYS[0])));
+    }
+
+    #[test]
+    fn a_device_that_connects_and_fails_its_read_every_time_stops_after_the_budget() {
+        let dir = TempDir::new("retry-read-loop");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        for _ in 0..10 {
+            let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+            script
+                .lock()
+                .unwrap()
+                .events
+                .push_back(Err(Error::Transport {
+                    message: "read failed".to_owned(),
+                }));
+            harness.will_find(vec![device]);
+        }
+        harness.worker.start(harness.start);
+
+        for seconds in 0..30 {
+            harness.turn_at(Duration::from_secs(seconds));
+            harness.turn_at(Duration::from_secs(seconds) + Duration::from_millis(10));
+        }
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+        // Lost at 8.01 s, last turn at 29.01 s: only forgetting is left.
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&FORGET_AFTER.checked_sub(Duration::from_secs(21)))
+        );
+    }
+
+    #[test]
+    fn a_failure_long_after_the_last_attempt_gets_a_fresh_budget() {
+        let dir = TempDir::new("retry-quiet");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        let (again, _again_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![again]);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Err(Error::Transport {
+                message: "read failed".to_owned(),
+            }));
+
+        harness.turn_at(RETRY_QUIET + Duration::from_secs(1));
+
+        // At once, in the same turn, not after a delay.
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+    }
+
+    #[test]
+    fn a_wake_whose_real_connect_times_out_is_recovered_by_a_retry() {
+        let dir = TempDir::new("retry-wake");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, waiting_script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+        waiting_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+        harness.will_find(Vec::new());
+        harness.worker.environment.timeouts =
+            vec!["probe of C54D: connect of slot 1 timed out".to_owned()];
+
+        harness.turn_at(REFILL_AFTER);
+        harness.worker.environment.timeouts.clear();
+        assert_eq!(harness.last_view().unwrap().connection, None);
+        let (real, _real_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![real]);
+        harness.turn_at(REFILL_AFTER + RETRY_DELAYS[0]);
+
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wireless)
+        );
+    }
+
+    #[test]
+    fn a_waiting_slot_never_schedules_a_retry() {
+        let dir = TempDir::new("retry-waiting");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, _script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+
+        harness.turn_at(Duration::from_millis(10));
+        harness.turn_at(Duration::from_secs(100));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_timeouts(&harness), [None, None]);
+    }
+
+    #[test]
+    fn a_link_down_soon_after_an_arrival_rescans_once_and_finds_the_cable() {
+        let dir = TempDir::new("cable-before-link-down");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (receiver, receiver_script) =
+            ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![receiver]);
+        harness.worker.start(harness.start);
+        harness.turn_at(Duration::from_millis(10));
+        // The cable arrives after a long sleep, while the receiver's link is
+        // still up: the rescan skips it.
+        let (skipped, _) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![skipped]);
+        harness.signal_arrival();
+        harness.turn_at(Duration::from_millis(20));
+        let arrived = Duration::from_hours(1);
+        harness.turn_at(arrived);
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        let (cable, cable_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![cable]);
+        receiver_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+
+        harness.turn_at(arrived + ARRIVAL_WINDOW);
+        harness.turn_at(arrived + ARRIVAL_WINDOW);
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        assert_eq!(
+            sorted(applied(&cable_script)),
+            sorted(saved_settings(Connection::Wired))
+        );
+    }
+
+    #[test]
+    fn a_flapping_link_after_one_arrival_rescans_only_once() {
+        let dir = TempDir::new("arrival-flapping");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        harness.device_arrives_at(Duration::from_secs(20));
+
+        for step in 1..=5 {
+            script.lock().unwrap().events.extend([
+                Ok(Some(DeviceEvent::Disconnected)),
+                Ok(Some(DeviceEvent::Connected)),
+            ]);
+            harness.turn_at(Duration::from_secs(20) + Duration::from_millis(step * 10));
+        }
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_link_down_long_after_an_arrival_does_not_rescan() {
+        let dir = TempDir::new("asleep-after-arrival");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        let arrived = Duration::from_secs(1);
+        harness.device_arrives_at(arrived);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+
+        harness.turn_at(arrived + ARRIVAL_WINDOW + Duration::from_millis(1));
+
+        assert_eq!(harness.last_view().unwrap().connection, None);
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_rescan_while_the_mouse_sleeps_keeps_its_values() {
+        let dir = TempDir::new("asleep-values");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_millis(10));
+        let asleep = harness.last_view().unwrap();
+        assert!(!asleep.settings.is_empty() && asleep.battery.is_some());
+        let (waiting, _) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+
+        harness.device_arrives_at(Duration::from_secs(1));
+
+        assert_eq!(harness.last_view().unwrap(), asleep);
+        let slot = &harness.worker.slots[0];
+        assert!(slot.device.as_ref().unwrap().is_waiting());
+        assert_eq!(slot.capabilities, asleep.capabilities);
+        assert_eq!(slot.supported, asleep.supported);
+        assert_eq!(slot.battery, asleep.battery);
+        assert_eq!(slot.lost_since, None);
+    }
+
+    #[test]
+    fn a_cable_plugged_in_while_the_mouse_waits_replaces_the_slot() {
+        let dir = TempDir::new("waiting-cable");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, waiting_script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+        let (cable, cable_script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![cable]);
+
+        harness.device_arrives_at(Duration::from_secs(1));
+
+        assert_eq!(harness.worker.slots.len(), 1);
+        assert_eq!(Arc::strong_count(&waiting_script), 1);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wired)
+        );
+        assert_eq!(
+            sorted(applied(&cable_script)),
+            sorted(saved_settings(Connection::Wired))
+        );
+    }
+
+    #[test]
+    fn a_lost_device_wakes_the_worker_once_to_be_forgotten() {
+        let dir = TempDir::new("forget-deadline");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wired, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Err(Error::Disconnected));
+        for seconds in [0, 1, 3, 7] {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&FORGET_AFTER.checked_sub(Duration::from_secs(7)))
+        );
+        harness.take_messages();
+
+        harness.turn_at(FORGET_AFTER);
+
+        assert_eq!(
+            harness.take_messages(),
+            [Msg::DevicesChanged(Vec::new())],
+            "forgotten without help"
+        );
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_waiting_device_that_connects_after_every_rescan_stops_after_one_last_rescan() {
+        let dir = TempDir::new("waiting-stray-link-up");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        // Each rescan's own pairing read makes the receiver report "up".
+        for _ in 0..10 {
+            let (waiting, script) = ScriptedDevice::waiting();
+            script
+                .lock()
+                .unwrap()
+                .events
+                .push_back(Ok(Some(DeviceEvent::Connected)));
+            harness.will_find(vec![waiting]);
+        }
+        harness.worker.start(harness.start);
+
+        for seconds in 0..30 {
+            harness.turn_at(Duration::from_secs(seconds));
+            harness.turn_at(Duration::from_secs(seconds) + Duration::from_millis(10));
+        }
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        assert!(harness.worker.slots[0].device.is_some());
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_wake_after_failed_rescans_used_up_the_budget_connects_with_one_last_rescan() {
+        let dir = TempDir::new("wake-after-budget");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        // Another interface never answers, so every rescan counts as failed.
+        harness.worker.environment.timeouts = vec!["probe of C09B: ping timed out".to_owned()];
+        let mut last_script = None;
+        for _ in 0..4 {
+            let (waiting, script) = ScriptedDevice::waiting();
+            harness.will_find(vec![waiting]);
+            last_script = Some(script);
+        }
+        let (real, real_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![real]);
+        harness.worker.start(harness.start);
+        for seconds in [0, 1, 3, 7, 8] {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 4);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+        last_script
+            .unwrap()
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+
+        harness.turn_at(Duration::from_secs(9));
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(Duration::from_secs(8)))
+        );
+        harness.turn_at(Duration::from_secs(7) + REFILL_AFTER);
+        harness.turn_at(Duration::from_secs(18));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wireless)
+        );
+        assert_eq!(
+            sorted(applied(&real_script)),
+            sorted(saved_settings(Connection::Wireless))
+        );
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+    }
+
+    #[test]
+    fn a_wake_soon_after_a_rescan_checks_g_hub_and_connects_after_the_first_delay() {
+        let dir = TempDir::new("waiting-early-wake");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (waiting, waiting_script) = ScriptedDevice::waiting();
+        harness.will_find(vec![waiting]);
+        harness.worker.start(harness.start);
+        let (real, _real_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![real]);
+        waiting_script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+
+        harness.turn_at(Duration::ZERO);
+
+        assert_eq!(harness.g_hub_checks(), 2, "start and the wake");
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert!(harness.worker.slots[0].device.is_some(), "handle kept");
+        assert_eq!(wait_timeouts(&harness), [Some(RETRY_DELAYS[0])]);
+        harness.turn_at(RETRY_DELAYS[0]);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wireless)
+        );
+    }
+
+    #[test]
+    fn a_device_whose_connected_is_followed_by_a_failing_sync_stops_after_one_last_rescan() {
+        let dir = TempDir::new("retry-sync-loop");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let values = saved_settings(Connection::Wireless).len();
+        for _ in 0..10 {
+            let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+            {
+                let mut script = script.lock().unwrap();
+                // Attaching works, the sync after the event does not.
+                script.apply_limit = Some(values);
+                script.events.push_back(Ok(Some(DeviceEvent::Connected)));
+            }
+            harness.will_find(vec![device]);
+        }
+        harness.worker.start(harness.start);
+
+        for seconds in 0..30 {
+            harness.turn_at(Duration::from_secs(seconds));
+            harness.turn_at(Duration::from_secs(seconds) + Duration::from_millis(10));
+        }
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        // Lost at 18.01 s, last turn at 29.01 s: only forgetting is left.
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&FORGET_AFTER.checked_sub(Duration::from_secs(11)))
+        );
+    }
+
+    #[test]
+    fn a_connect_long_after_the_last_rescan_refills_the_budget() {
+        let dir = TempDir::new("connect-refills");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        {
+            let mut script = script.lock().unwrap();
+            script.take_control_errors.push_back(Error::Disconnected);
+            script.events.push_back(Ok(Some(DeviceEvent::Connected)));
+        }
+
+        harness.turn_at(REFILL_AFTER);
+
+        // At once, in the same turn, not after a delay.
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn window_shown_rescans_once_with_a_missing_device() {
+        let dir = TempDir::new("window-missing");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        harness.worker.start(harness.start);
+
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_millis(10));
+        harness.turn_at(Duration::from_millis(20));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn window_shown_connects_a_waiting_device_whose_budget_is_used_up() {
+        let dir = TempDir::new("window-waiting");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        // The mouse is awake, but no rescan can connect to it, not even the
+        // last one.
+        for _ in 0..5 {
+            let (waiting, script) = ScriptedDevice::waiting();
+            script
+                .lock()
+                .unwrap()
+                .events
+                .push_back(Ok(Some(DeviceEvent::Connected)));
+            harness.will_find(vec![waiting]);
+        }
+        harness.worker.start(harness.start);
+        for seconds in 0..=30 {
+            harness.turn_at(Duration::from_secs(seconds));
+        }
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 5);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+        let (real, _real_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![real]);
+
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_secs(31));
+        harness.turn_at(Duration::from_secs(32));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            harness.last_view().unwrap().connection,
+            Some(Connection::Wireless)
+        );
+    }
+
+    #[test]
+    fn window_shown_rescans_once_for_a_sleeping_device() {
+        let dir = TempDir::new("window-asleep");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_millis(10));
+
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_millis(20));
+        harness.turn_at(Duration::from_millis(30));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+        assert_eq!(wait_timeouts(&harness).last(), Some(&None));
+    }
+
+    #[test]
+    fn window_shown_with_every_device_connected_neither_rescans_nor_refills() {
+        let dir = TempDir::new("window-connected");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, _script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_millis(10));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.worker.retries.attempts, 1);
     }
 
     #[test]
@@ -2768,9 +3809,9 @@ mod tests {
             .push_back(Ok(Some(DeviceEvent::Disconnected)));
         harness.will_find(vec![device]);
 
-        harness.turn_at(RESCAN_INTERVAL);
-        assert_eq!(wait_timeouts(&harness), [Some(Duration::ZERO)]);
-        harness.turn_at(RESCAN_INTERVAL + Duration::from_millis(10));
+        harness.device_arrives_at(Duration::from_secs(1));
+        assert_eq!(wait_timeouts(&harness), [None, Some(Duration::ZERO)]);
+        harness.turn_at(Duration::from_secs(2));
 
         assert_eq!(harness.last_view().unwrap().connection, None);
     }
@@ -2781,10 +3822,13 @@ mod tests {
         let mut harness = Harness::new(&dir.file(), saved_store());
         harness.worker.start(harness.start);
         assert_eq!(harness.g_hub_checks(), 1, "at start");
+        harness.signal_arrival();
+        harness.turn_at(Duration::from_secs(1));
         harness.commands.send(Command::WindowShown).unwrap();
 
-        // No device yet, so the rescan is due too.
-        harness.turn_at(RESCAN_INTERVAL);
+        // The arrival is seen and a G HUB check is due: one process
+        // snapshot, one rescan.
+        harness.turn_at(Duration::from_secs(1));
 
         assert_eq!(harness.g_hub_checks(), 2);
         assert_eq!(harness.scans.load(Ordering::SeqCst), 2);

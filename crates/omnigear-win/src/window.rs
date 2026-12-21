@@ -136,7 +136,9 @@ impl Shell {
 
     /// Hides the window if the user works in it, otherwise shows it like
     /// [`Shell::show_window`], as soon as the current message is handled.
-    pub fn toggle_window(&self) {
+    /// Returns whether it shows the window.
+    #[must_use]
+    pub fn toggle_window(&self) -> bool {
         // SAFETY: plain query.
         let in_front = unsafe { GetForegroundWindow() } == self.hwnd;
         // The widget and tray menus bring the window to the foreground even
@@ -145,11 +147,13 @@ impl Shell {
         let visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
         // SAFETY: plain query of a window handle.
         let minimized = unsafe { IsIconic(self.hwnd) }.as_bool();
-        if in_front && visible && !minimized {
+        let hide = in_front && visible && !minimized;
+        if hide {
             self.hide_window();
         } else {
             self.show_window();
         }
+        !hide
     }
 
     /// Closes the window for good, which ends [`run_app`].

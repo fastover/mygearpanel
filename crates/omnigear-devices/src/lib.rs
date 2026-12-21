@@ -7,6 +7,10 @@
 #![forbid(unsafe_code)]
 
 use omnigear_core::{Connection, Device};
+/// The USB vendor ID of Logitech, so far the only vendor whose devices are
+/// found; a program that watches for arrivals watches for this one.
+#[cfg(windows)]
+pub use omnigear_logitech::VENDOR_ID as LOGITECH_VENDOR_ID;
 
 #[cfg(windows)]
 mod hid;
