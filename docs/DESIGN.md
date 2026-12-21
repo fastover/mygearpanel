@@ -156,4 +156,5 @@ battery, no name; the name and level are in the widget's native tooltip on
 hover.
 States: normal, accent fill; low (percent at or below 20 and not charging,
 `LOW_BATTERY_PERCENT`), danger fill and percent; charging, success fill and
-bolt.
+bolt; not connected, no fill and no bolt, the glyph and the last percent muted,
+never red.
