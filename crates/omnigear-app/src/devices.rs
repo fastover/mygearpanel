@@ -1020,7 +1020,11 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             battery: if waiting {
                 None
             } else {
-                device.battery().ok().flatten()
+                match device.battery() {
+                    Ok(battery) => battery,
+                    // A failed read says nothing: keep what the slot knew.
+                    Err(_) => index.and_then(|index| self.slots[index].battery),
+                }
             },
             info,
             device: Some(device),
@@ -1362,6 +1366,8 @@ mod tests {
         handles: Vec<WaitHandle>,
         /// The timeout of every `poll_event` call.
         poll_timeouts: Vec<Duration>,
+        /// Whether `battery` fails.
+        battery_fails: bool,
     }
 
     type Shared = Arc<Mutex<Script>>;
@@ -1514,6 +1520,9 @@ mod tests {
         }
 
         fn battery(&mut self) -> omnigear_core::Result<Option<Battery>> {
+            if self.script.lock().unwrap().battery_fails {
+                return Err(Error::Timeout);
+            }
             Ok(Some(Battery::new(80, false)?))
         }
 
@@ -3442,6 +3451,32 @@ mod tests {
         assert_eq!(slot.supported, asleep.supported);
         assert_eq!(slot.battery, asleep.battery);
         assert_eq!(slot.lost_since, None);
+    }
+
+    #[test]
+    fn a_mouse_found_again_with_a_failing_battery_read_keeps_its_last_level() {
+        let dir = TempDir::new("found-battery-error");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (device, script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        script
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_millis(10));
+        let before = harness.last_view().unwrap().battery;
+        assert!(before.is_some());
+        let (again, again_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        again_script.lock().unwrap().battery_fails = true;
+        harness.will_find(vec![again]);
+
+        harness.device_arrives_at(Duration::from_secs(1));
+
+        let view = harness.last_view().unwrap();
+        assert!(view.connection.is_some());
+        assert_eq!(view.battery, before);
     }
 
     #[test]
