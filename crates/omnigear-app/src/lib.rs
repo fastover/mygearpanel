@@ -35,6 +35,7 @@ pub mod app;
 pub mod autostart;
 pub mod devices;
 pub mod gallery;
+pub mod keyboard_page;
 pub mod low_battery;
 pub mod mouse_page;
 pub mod oled;

@@ -198,6 +198,16 @@ mod tests {
                 strings.tray_open,
                 strings.tray_exit,
                 strings.low_battery_title,
+                strings.oled_display,
+                strings.oled_live_stats,
+                strings.oled_refresh_interval,
+                strings.oled_metrics,
+                strings.oled_metric_clock,
+                strings.oled_metric_battery,
+                strings.oled_metric_cpu_load,
+                strings.oled_metric_ram,
+                strings.oled_metric_gpu_temp,
+                strings.oled_stay_light_hint,
             ]
         };
         let english = texts(Language::English.strings());

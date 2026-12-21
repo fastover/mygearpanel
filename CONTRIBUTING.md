@@ -43,13 +43,15 @@ crates/
     src/strings.rs      `Strings`: one field per text
     src/en.rs, pl.rs    `const EN`, `const PL`: the texts of one language
   omnigear-win/         Windows backend: window, Direct2D, DirectWrite, PNG
-                        screenshots, the Windows language; the only crate
-                        with `unsafe`
+                        screenshots, native telemetry (`telemetry.rs`), the
+                        Windows language; the only crate with `unsafe`
   omnigear-app/         the desktop app `omnigear-app` (Velopack updates)
     build.rs, omnigear-app.rc  embed the app icon into the exe
     src/app.rs          model, messages, update and the main page
     src/gallery.rs      the `--gallery` page: every widget with sample values
     src/mouse_page.rs   the settings of the selected mouse on the main page
+    src/keyboard_page.rs  the settings of the selected keyboard (OLED live stats)
+    src/oled.rs         128×40 monochrome OLED configuration and bitmap renderer
     src/sample.rs       sample devices in named states: screenshots and tests
     src/simulated.rs    simulated mice for the device worker (`--sample-devices`)
     src/main.rs         starts Velopack and the window (or a screenshot)
@@ -59,7 +61,8 @@ crates/
                         the only crate that knows every driver
   omnigear-cli/         the `omnigear` binary (documented in docs/CLI.md)
   omnigear-<vendor>/    one driver crate per vendor protocol
-                        (omnigear-logitech: HID++ 2.0)
+                        (`omnigear-logitech`: HID++ 2.0;
+                        `omnigear-steelseries`: Apex OLED)
 assets/icon/            the app icon: SVG sources and the generated ICO and PNG
 docs/
   README.md             the map: which doc to read for which task

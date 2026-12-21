@@ -222,6 +222,23 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   when the last rescan was less than 10 s ago. The waiting handle stays until
   the rescan replaces it. A link error that breaks a handle (apply, take
   control, sync) drops it.
+- **OLED live stats (`oled.rs`, `keyboard_page.rs`, `omnigear-win/src/telemetry.rs`):**
+  off by default, stored per device under `oled.<vid:pid>.enabled`,
+  `oled.<vid:pid>.interval_ms` (`2000`, `5000`, `10000`) and
+  `oled.<vid:pid>.metrics` in `app.txt` (`preferences.rs`). The device worker
+  renders 128×40 monochrome bitmaps in `oled.rs` and sends them through
+  `Device::write_oled` only when the pixel buffer changes, shifting the image
+  by 1–2 pixels inside the free margins every 5 minutes (`OLED_SHIFT_INTERVAL`)
+  to protect against burn-in. Native OS telemetry lives in
+  `omnigear-win/src/telemetry.rs` with zero extra crates (`GetSystemTimes` for
+  CPU load, `GlobalMemoryStatusEx` for RAM usage, `GetLocalTime` for the clock,
+  and dynamically loaded `System32\nvml.dll` for NVIDIA GPU temperature; on
+  dual-GPU laptops, querying NVML may wake or keep the discrete NVIDIA GPU
+  awake). Only enabled metrics are read: clock-only wakes once per minute,
+  battery-only redraws on battery events plus the 5-minute burn-in shift
+  without re-sampling CPU/RAM/GPU, and locking the desktop
+  (`WM_WTSSESSION_CHANGE`) or sleeping (`WM_POWERBROADCAST`) clears the OLED
+  to black, pauses all updates, and releases telemetry until unlock/resume.
 
 ## Updates
 
