@@ -10,6 +10,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use omnigear_ui::Theme;
 use omnigear_ui::element::{Draw, State};
@@ -131,8 +132,6 @@ struct Wanted {
 pub(crate) struct TaskbarWidgets {
     /// The window that gets the widgets' events.
     host: HWND,
-    /// The message Windows broadcasts when the taskbar is (re)created.
-    taskbar_created: u32,
     /// The taskbar the windows are in; `None` before the first window.
     bar: Option<HWND>,
     /// Requested widgets in sidebar order.
@@ -152,12 +151,8 @@ impl TaskbarWidgets {
     /// [`TaskbarWidgets::update`] asks for one.
     pub(crate) fn new(host: HWND, theme: &Theme) -> Self {
         register_class();
-        // Zero means a failure, see `is_taskbar_created`.
-        // SAFETY: the name is a static wide string.
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         Self {
             host,
-            taskbar_created,
             bar: None,
             requested: Vec::new(),
             theme: theme.clone(),
@@ -214,12 +209,6 @@ impl TaskbarWidgets {
         self.measured.clear();
         self.bar = None;
         self.sync();
-    }
-
-    /// Whether `msg` says the taskbar was (re)created.
-    pub(crate) fn is_taskbar_created(&self, msg: u32) -> bool {
-        // Zero is a real message too (WM_NULL).
-        self.taskbar_created != 0 && msg == self.taskbar_created
     }
 
     /// Handles a message of the host window; returns what the user chose.
@@ -297,8 +286,23 @@ impl TaskbarWidgets {
         if ids == self.measured && bar.is_some_and(is_hidden) {
             return;
         }
-        let rects = bar.map_or_else(Vec::new, |bar| measure(bar, &ids));
+        let measured = bar.and_then(|bar| measure(bar, &ids));
         let dpi = bar.map_or(96, taskbar_dpi);
+        if ids == self.measured
+            && measured
+                .as_ref()
+                .is_some_and(|measured| self.stays_put(&ids, measured, dpi))
+        {
+            return;
+        }
+        let rects: Vec<(WidgetId, RECT)> = measured.map_or_else(Vec::new, |measured| {
+            let bar = measured.bar;
+            measured
+                .ideal
+                .into_iter()
+                .map(|(id, rect)| (id, relative_to(rect, bar)))
+                .collect()
+        });
         for (id, window) in &mut self.windows {
             let rect = rects
                 .iter()
@@ -307,6 +311,25 @@ impl TaskbarWidgets {
             window.move_to(rect, dpi);
         }
         self.measured = ids;
+    }
+
+    /// Whether the placed windows among `ids` may stay where they are: they
+    /// are drawn at `dpi` already and [`stays`] holds for them.
+    fn stays_put(&self, ids: &[WidgetId], measured: &Measured, dpi: u32) -> bool {
+        let mut current = Vec::new();
+        for id in ids {
+            let Some(window) = self.windows.get(id) else {
+                continue;
+            };
+            let Some(place) = window.place else {
+                continue;
+            };
+            if window.dpi != dpi {
+                return false;
+            }
+            current.push((*id, from_relative(place, measured.bar)));
+        }
+        stays(&current, measured)
     }
 
     /// Paints the windows whose content changed, shows the placed ones and
@@ -632,24 +655,97 @@ fn is_hidden(bar: HWND) -> bool {
         .is_some_and(|rect| taskbar_hidden(auto_hidden(bar, rect), notification_state()))
 }
 
-/// Returns where the widgets `ids` go in taskbar `bar`, relative to it, in
-/// order, as many as fit; none if the taskbar cannot be measured.
-fn measure(bar: HWND, ids: &[WidgetId]) -> Vec<(WidgetId, RECT)> {
-    let Some(bar_rect) = window_rect(bar) else {
-        return Vec::new();
-    };
+/// What the taskbar looks like to the widgets, all in screen coordinates.
+struct Measured {
+    /// The taskbar.
+    bar: RECT,
+    /// Where widgets may go.
+    band: RECT,
+    /// Other programs' items.
+    foreign: Vec<RECT>,
+    /// Where the widgets would go now, in order, as many as fit.
+    ideal: Vec<(WidgetId, RECT)>,
+}
+
+/// Measures taskbar `bar` for the widgets `ids`; `None` if it cannot be
+/// measured.
+fn measure(bar: HWND, ids: &[WidgetId]) -> Option<Measured> {
+    let bar_rect = window_rect(bar)?;
     // SAFETY: the class name is a static wide string; `bar` is a handle
     // that may have gone, which only makes the call fail.
     let notify = unsafe { FindWindowExW(Some(bar), None, w!("TrayNotifyWnd"), PCWSTR::null()) };
-    let Some(notify_rect) = notify.ok().and_then(window_rect) else {
-        return Vec::new();
-    };
+    let notify_rect = notify.ok().and_then(window_rect)?;
     let band = free_band(bar_rect, notify_rect.left);
-    let limit = right_limit(notify_rect.left, &foreign_rects(bar, bar_rect), band);
-    widget_rects(bar_rect, limit, dpi_scale(taskbar_dpi(bar)), ids)
-        .into_iter()
-        .map(|(id, rect)| (id, relative_to(rect, bar_rect)))
-        .collect()
+    let foreign = foreign_rects(bar, bar_rect);
+    let limit = right_limit(notify_rect.left, &foreign, band);
+    Some(Measured {
+        bar: bar_rect,
+        band,
+        ideal: widget_rects(bar_rect, limit, dpi_scale(taskbar_dpi(bar)), ids),
+        foreign,
+    })
+}
+
+/// Whether `msg` is the message Windows broadcasts when the taskbar is
+/// (re)created.
+///
+/// Needs no widgets, so the window procedure can ask it while the state is
+/// borrowed. The id is looked up once: the same name gives the same id.
+pub(crate) fn is_taskbar_created(msg: u32) -> bool {
+    static ID: OnceLock<u32> = OnceLock::new();
+    let id = *ID.get_or_init(|| {
+        // SAFETY: the name is a static wide string.
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
+    });
+    // Zero means a failure, and is a real message too (WM_NULL).
+    id != 0 && msg == id
+}
+
+/// Whether widgets standing at `current` (in order) may stay there.
+///
+/// Another program may place its item next to ours and make room for us at
+/// the same time; if each moved at every difference, both would jump for
+/// ever. So the widgets stay while they are uncovered and close to where
+/// they would go: less than one widget width left of it (a gap that size
+/// would be wasted room), and any distance to the right of it. The usual
+/// cause of standing right of the ideal place is an item left of our
+/// widget that pulls the ideal place further left while our widget is
+/// still uncovered; moving then would only invite the item to move again.
+///
+/// They stay only if the ids of `measured.ideal` are the first ids of
+/// `current`, in the same order; else a widget without a place could be
+/// skipped while another one stands.
+fn stays(current: &[(WidgetId, RECT)], measured: &Measured) -> bool {
+    let Some(&(_, first)) = current.first() else {
+        return false;
+    };
+    // Widgets that fit before must still fit; more may stay than the ideal
+    // holds, because the neighbour may leave room for one only.
+    if current.len() < measured.ideal.len() {
+        return false;
+    }
+    if !measured
+        .ideal
+        .iter()
+        .zip(current)
+        .all(|(ideal, placed)| ideal.0 == placed.0)
+    {
+        return false;
+    }
+    let free = current.iter().all(|&(_, rect)| {
+        inside(rect, measured.band) && !measured.foreign.iter().any(|&item| intersects(rect, item))
+    });
+    if !free {
+        return false;
+    }
+    let Some(&(_, ideal)) = measured.ideal.first() else {
+        return true;
+    };
+    let width = first.right - first.left;
+    ideal.right - ideal.left == width
+        && ideal.bottom - ideal.top == first.bottom - first.top
+        && ideal.top == first.top
+        && ideal.left - first.left < width
 }
 
 /// Returns `rect` measured from the top-left corner of `origin`.
@@ -659,6 +755,17 @@ fn relative_to(rect: RECT, origin: RECT) -> RECT {
         top: rect.top - origin.top,
         right: rect.right - origin.left,
         bottom: rect.bottom - origin.top,
+    }
+}
+
+/// Returns `rect`, given from the top-left corner of `origin`, in the
+/// coordinates `origin` is in (the inverse of [`relative_to`]).
+fn from_relative(rect: RECT, origin: RECT) -> RECT {
+    RECT {
+        left: rect.left + origin.left,
+        top: rect.top + origin.top,
+        right: rect.right + origin.left,
+        bottom: rect.bottom + origin.top,
     }
 }
 
@@ -1054,6 +1161,145 @@ mod tests {
         assert!(inside(BAR, monitor));
         // An auto-hidden bar slides down until 2 px are left on screen.
         assert!(!inside(rect(0, 1078, 1920, 1126), monitor));
+    }
+
+    /// The taskbar as the widgets `ids` see it at 100 % with `foreign` items.
+    fn measured(foreign: Vec<RECT>, ids: &[WidgetId]) -> Measured {
+        let band = free_band(BAR, NOTIFY.left);
+        let limit = right_limit(NOTIFY.left, &foreign, band);
+        Measured {
+            bar: BAR,
+            band,
+            ideal: widget_rects(BAR, limit, 1.0, ids),
+            foreign,
+        }
+    }
+
+    #[test]
+    fn widgets_stay_when_an_item_beside_them_moves_a_few_pixels() {
+        let current = [(1, rect(1504, 1040, 1576, 1072))];
+
+        // The ideal place is 8 px further right.
+        let right = measured(vec![rect(1588, 1032, 1700, 1080)], &[1]);
+        assert!(stays(&current, &right));
+        // The ideal place is further left, with a gap of 1 px.
+        let left = measured(vec![rect(1577, 1032, 1700, 1080)], &[1]);
+        assert!(stays(&current, &left));
+    }
+
+    #[test]
+    fn widgets_move_when_an_item_covers_them() {
+        let current = [(1, rect(1504, 1040, 1576, 1072))];
+
+        let covered = measured(vec![rect(1570, 1032, 1700, 1080)], &[1]);
+
+        assert!(!stays(&current, &covered));
+    }
+
+    #[test]
+    fn widgets_move_into_a_gap_of_a_whole_widget() {
+        let current = [(1, rect(1504, 1040, 1576, 1072))];
+
+        // The ideal place is 120 px further right.
+        assert!(!stays(&current, &measured(vec![], &[1])));
+        // Exactly one widget width further right: move.
+        let one_width = measured(vec![rect(1652, 1032, 1700, 1080)], &[1]);
+        assert!(!stays(&current, &one_width));
+        // One pixel less: stay.
+        let less = measured(vec![rect(1651, 1032, 1700, 1080)], &[1]);
+        assert!(stays(&current, &less));
+    }
+
+    #[test]
+    fn widgets_stay_beside_an_item_on_their_left() {
+        let current = [(1, rect(1624, 1040, 1696, 1072))];
+
+        let beside = measured(vec![rect(1560, 1032, 1620, 1080)], &[1]);
+
+        assert!(stays(&current, &beside));
+    }
+
+    #[test]
+    fn widgets_move_when_the_notification_area_reaches_them() {
+        let current = [(1, rect(1640, 1040, 1712, 1072))];
+
+        assert!(!stays(&current, &measured(vec![], &[1])));
+    }
+
+    #[test]
+    fn both_widgets_stay_when_the_ideal_place_has_room_for_one() {
+        let current = [
+            (1, rect(1624, 1040, 1696, 1072)),
+            (2, rect(1548, 1040, 1620, 1072)),
+        ];
+
+        // 138 px of room left of the item: `ideal` holds one widget only.
+        let tight = measured(vec![rect(1390, 1032, 1500, 1080)], &[1, 2]);
+
+        assert_eq!(tight.ideal.len(), 1);
+        assert!(stays(&current, &tight));
+    }
+
+    #[test]
+    fn widgets_move_for_a_new_size() {
+        let current = [(1, rect(1586, 1032, 1694, 1080))];
+
+        assert!(!stays(&current, &measured(vec![], &[1])));
+    }
+
+    #[test]
+    fn two_programs_that_make_room_for_each_other_come_to_rest() {
+        let mut ours = measured(vec![], &[1]).ideal[0].1;
+        let start = ours;
+        for _ in 0..10 {
+            // The neighbour ends 4 px left of our widget.
+            let item = rect(ours.left - 4 - 60, 1032, ours.left - 4, 1080);
+            let seen = measured(vec![item], &[1]);
+            if !stays(&[(1, ours)], &seen) {
+                ours = seen.ideal[0].1;
+            }
+            assert_eq!(ours, start);
+        }
+    }
+
+    #[test]
+    fn widgets_move_when_a_widget_without_a_place_would_be_skipped() {
+        // Widget 1 has no place; only widget 2 stands, at the place of 1.
+        let ideal = measured(vec![], &[1]);
+        let current = [(2, ideal.ideal[0].1)];
+
+        assert!(!stays(&current, &ideal));
+    }
+
+    #[test]
+    fn widgets_move_when_one_stands_and_the_ideal_holds_two() {
+        let both = measured(vec![], &[1, 2]);
+        assert_eq!(both.ideal.len(), 2);
+        let current = [both.ideal[0]];
+
+        assert!(!stays(&current, &both));
+    }
+
+    #[test]
+    fn widgets_move_when_only_the_top_differs() {
+        let ideal = measured(vec![], &[1]);
+        let mut place = ideal.ideal[0].1;
+        place.top -= 1;
+        place.bottom -= 1;
+
+        assert!(!stays(&[(1, place)], &ideal));
+        assert!(stays(&[ideal.ideal[0]], &ideal));
+    }
+
+    #[test]
+    fn relative_places_round_trip_on_a_taskbar_that_does_not_start_at_zero() {
+        let bar = rect(1920, 1032, 3840, 1080);
+        let widget = rect(3544, 1040, 3616, 1072);
+
+        let relative = relative_to(widget, bar);
+
+        assert_eq!(relative, rect(1624, 8, 1696, 40));
+        assert_eq!(from_relative(relative, bar), widget);
     }
 
     #[test]
