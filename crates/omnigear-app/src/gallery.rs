@@ -263,12 +263,13 @@ fn stat_tiles(gallery: &Gallery, strings: &Strings) -> Element<Msg> {
     ])
 }
 
-/// Normal, low and charging sample badges, as shown on the taskbar.
+/// Normal, low, charging and not connected sample badges, as shown on the taskbar.
 fn battery_badges() -> Element<Msg> {
     Element::row(vec![
         BatteryBadge::new(Glyph::MOUSE, 88, false).into(),
         BatteryBadge::new(Glyph::KEYBOARD, 15, false).into(),
         BatteryBadge::new(Glyph::HEADSET, 100, true).into(),
+        BatteryBadge::not_connected(Glyph::MOUSE, 64).into(),
     ])
     .spacing(Space::M)
 }

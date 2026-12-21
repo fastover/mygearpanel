@@ -34,13 +34,15 @@ const FADE: f32 = 0.5;
 ///
 /// The fill is in the accent color, in the danger color (like the percent)
 /// when the battery is low, and in the success color while charging, when a
-/// bolt also precedes the percent. It always has the size
-/// [`BATTERY_BADGE_SIZE`], so a row of badges does not jump around.
+/// bolt also precedes the percent. A device that is not connected has no fill
+/// and no bolt, and its glyph and last percent are muted, never red. It always
+/// has the size [`BATTERY_BADGE_SIZE`], so a row of badges does not jump around.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryBadge {
     glyph: Glyph,
     percent: u8,
     charging: bool,
+    connected: bool,
 }
 
 impl BatteryBadge {
@@ -52,6 +54,17 @@ impl BatteryBadge {
             glyph,
             percent: if percent > 100 { 100 } else { percent },
             charging,
+            connected: true,
+        }
+    }
+
+    /// Creates a badge for a device that is not connected, shown as `glyph`
+    /// with its last known percent (at most 100).
+    #[must_use]
+    pub const fn not_connected(glyph: Glyph, percent: u8) -> Self {
+        Self {
+            connected: false,
+            ..Self::new(glyph, percent, false)
         }
     }
 
@@ -77,13 +90,20 @@ impl Draw for BatteryBadge {
         let radius = theme.radii.medium;
         canvas.fill_rect(rect, radius, Fill::Solid(colors.surface));
 
-        let level = rect.x + rect.width * f32::from(self.percent) / 100.0;
-        let tint = self.level_color(theme).with_alpha(LEVEL_ALPHA);
-        fill_until(canvas, rect, radius, level, tint);
+        if self.connected {
+            let level = rect.x + rect.width * f32::from(self.percent) / 100.0;
+            let tint = self.level_color(theme).with_alpha(LEVEL_ALPHA);
+            fill_until(canvas, rect, radius, level, tint);
+        }
+        let content = if self.connected {
+            colors.text
+        } else {
+            colors.text_muted
+        };
 
         let icon_size = theme.metrics.icon_size;
         let (device_icon, after_icon) = rect.inset(PADDING, 0.0).split_left(icon_size);
-        canvas.icon(self.glyph, device_icon, icon_size, colors.text);
+        canvas.icon(self.glyph, device_icon, icon_size, content);
 
         if self.charging {
             let (_, after) = after_icon.split_left(BOLT_GAP);
@@ -92,7 +112,8 @@ impl Draw for BatteryBadge {
         }
 
         let mut style = theme.text_style(TextRole::Body).aligned(TextAlign::End);
-        if is_low(self.percent, self.charging) {
+        style.color = content;
+        if self.connected && is_low(self.percent, self.charging) {
             style.color = colors.danger;
         }
         let text = Rect::new(
@@ -327,6 +348,36 @@ mod tests {
             color(20, true),
             Some(colors.success.with_alpha(LEVEL_ALPHA))
         );
+    }
+
+    #[test]
+    fn battery_badge_not_connected_is_muted_without_fill() {
+        let theme = Theme::dark();
+
+        let (_, canvas) = render::<u8>(
+            // Low, which must not show in red here.
+            BatteryBadge::not_connected(Glyph::MOUSE, 10),
+            BATTERY_BADGE_SIZE,
+            None,
+        );
+
+        assert_eq!(canvas.texts(), vec!["10%"]);
+        assert_eq!(text_color(canvas.calls()), Some(theme.colors.text_muted));
+        let fills = canvas
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, DrawCall::FillRect { .. }))
+            .count();
+        assert_eq!(fills, 1, "only the background: {:?}", canvas.calls());
+        let icons: Vec<_> = canvas
+            .calls()
+            .iter()
+            .filter_map(|call| match call {
+                DrawCall::Icon { glyph, color, .. } => Some((*glyph, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(icons, vec![(Glyph::MOUSE, theme.colors.text_muted)]);
     }
 
     #[test]
