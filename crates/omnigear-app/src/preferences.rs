@@ -15,7 +15,7 @@
 //! version's options survive. Reading never fails: a missing or damaged
 //! file gives the defaults.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -23,11 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
+use crate::oled::{OledConfig, OledInterval, OledMetric};
 use crate::settings_store::{DeviceKey, app_data_file, write_atomically};
 
 const CLOSE_TO_TRAY_KEY: &str = "close_to_tray";
 const START_WITH_WINDOWS_KEY: &str = "start_with_windows";
 const TASKBAR_PREFIX: &str = "taskbar.";
+const OLED_PREFIX: &str = "oled.";
 
 /// The options of the app.
 ///
@@ -56,6 +58,8 @@ pub struct Preferences {
     pub start_with_windows: bool,
     /// Devices whose taskbar widget the user switched off.
     hidden_widgets: BTreeSet<DeviceKey>,
+    /// Per-device OLED live display settings.
+    oled: BTreeMap<DeviceKey, OledConfig>,
     /// Lines this version does not understand, kept as they were read.
     unknown_lines: Vec<String>,
 }
@@ -66,6 +70,7 @@ impl Default for Preferences {
             close_to_tray: true,
             start_with_windows: true,
             hidden_widgets: BTreeSet::new(),
+            oled: BTreeMap::new(),
             unknown_lines: Vec::new(),
         }
     }
@@ -130,6 +135,9 @@ impl Preferences {
             return false;
         };
         let (key, value) = (key.trim(), value.trim());
+        if let Some(rest) = key.strip_prefix(OLED_PREFIX) {
+            return self.apply_oled(rest, value);
+        }
         let Some(on) = parse_bool(value) else {
             return false;
         };
@@ -151,8 +159,54 @@ impl Preferences {
         true
     }
 
+    /// Applies one `oled.<vid:pid>.<field> = <value>` entry.
+    fn apply_oled(&mut self, rest: &str, value: &str) -> bool {
+        let Some((device_text, field)) = rest.split_once('.') else {
+            return false;
+        };
+        let Ok(device) = device_text.parse::<DeviceKey>() else {
+            return false;
+        };
+        match field {
+            "enabled" => {
+                let Some(enabled) = parse_bool(value) else {
+                    return false;
+                };
+                self.oled.entry(device).or_default().enabled = enabled;
+                true
+            }
+            "interval_ms" => {
+                let Some(interval) = value
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(OledInterval::from_millis)
+                else {
+                    return false;
+                };
+                self.oled.entry(device).or_default().interval = interval;
+                true
+            }
+            "metrics" => {
+                if value.is_empty() {
+                    self.oled.entry(device).or_default().set_metrics([]);
+                    return true;
+                }
+                let mut parsed = Vec::new();
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    let Ok(metric) = token.parse::<OledMetric>() else {
+                        return false;
+                    };
+                    parsed.push(metric);
+                }
+                self.oled.entry(device).or_default().set_metrics(parsed);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Renders the file text: `close_to_tray`, `start_with_windows`, the
-    /// hidden devices sorted,
+    /// hidden devices sorted, per-device OLED settings sorted,
     /// then the lines that were not understood.
     #[must_use]
     pub fn to_text(&self) -> String {
@@ -164,11 +218,42 @@ impl Preferences {
             // Writing to a `String` cannot fail.
             let _ = writeln!(text, "{TASKBAR_PREFIX}{device} = false");
         }
+        for (device, config) in &self.oled {
+            let _ = writeln!(text, "{OLED_PREFIX}{device}.enabled = {}", config.enabled);
+            let _ = writeln!(
+                text,
+                "{OLED_PREFIX}{device}.interval_ms = {}",
+                config.interval.as_millis()
+            );
+            let metrics: Vec<&str> = config.metrics().iter().map(|m| m.as_key()).collect();
+            let _ = writeln!(
+                text,
+                "{OLED_PREFIX}{device}.metrics = {}",
+                metrics.join(",")
+            );
+        }
         for line in &self.unknown_lines {
             text.push_str(line);
             text.push('\n');
         }
         text
+    }
+
+    /// Returns the OLED configuration of `device` (default: off).
+    #[must_use]
+    pub fn oled_config(&self, device: DeviceKey) -> OledConfig {
+        self.oled.get(&device).cloned().unwrap_or_default()
+    }
+
+    /// Saves the OLED configuration of `device`.
+    pub fn set_oled_config(&mut self, device: DeviceKey, config: OledConfig) {
+        self.oled.insert(device, config);
+    }
+
+    /// Returns every stored per-device OLED configuration.
+    #[must_use]
+    pub const fn oled_configs(&self) -> &BTreeMap<DeviceKey, OledConfig> {
+        &self.oled
     }
 
     /// Whether `device` gets a widget on the taskbar (on unless switched
@@ -227,6 +312,54 @@ mod tests {
 
     const MOUSE: DeviceKey = DeviceKey::new(0x046d, 0x40a9);
     const HEADSET: DeviceKey = DeviceKey::new(0x1038, 0x12e0);
+
+    #[test]
+    fn oled_preferences_round_trip_and_clamp_malformed_metrics() {
+        let keyboard = DeviceKey::new(0x1038, 0x1610);
+        let mut preferences = Preferences::default();
+        let config = crate::oled::OledConfig::new(
+            true,
+            crate::oled::OledInterval::Ms5000,
+            vec![
+                crate::oled::OledMetric::Clock,
+                crate::oled::OledMetric::GpuTemp,
+            ],
+        );
+        preferences.set_oled_config(keyboard, config.clone());
+
+        let reparsed = Preferences::parse(&preferences.to_text());
+        assert_eq!(reparsed.oled_config(keyboard), config);
+
+        let messy = "\
+            oled.1038:1610.enabled = true\n\
+            oled.1038:1610.interval_ms = 10000\n\
+            oled.1038:1610.metrics = clock,clock,gpu_temp,ram,cpu_load,battery\n";
+        let loaded = Preferences::parse(messy).oled_config(keyboard);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.interval, crate::oled::OledInterval::Ms10000);
+        assert_eq!(
+            loaded.metrics(),
+            [
+                crate::oled::OledMetric::Clock,
+                crate::oled::OledMetric::GpuTemp,
+                crate::oled::OledMetric::RamUsage,
+                crate::oled::OledMetric::CpuLoad,
+            ]
+        );
+    }
+
+    #[test]
+    fn oled_preferences_preserves_unknown_metric_lines_and_allows_empty() {
+        let keyboard = DeviceKey::new(0x1038, 0x1610);
+        let future = "oled.1038:1610.metrics = clock,future_metric\n";
+        let parsed = Preferences::parse(future);
+
+        // Unknown token line is kept verbatim for forward compatibility.
+        assert!(parsed.to_text().contains(future));
+        // Empty value explicitly clears metrics to [].
+        let cleared = Preferences::parse("oled.1038:1610.metrics = \n");
+        assert_eq!(cleared.oled_config(keyboard).metrics(), []);
+    }
 
     #[test]
     fn preferences_default_closes_to_tray_and_shows_every_device() {

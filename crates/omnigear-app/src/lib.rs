@@ -37,6 +37,7 @@ pub mod devices;
 pub mod gallery;
 pub mod low_battery;
 pub mod mouse_page;
+pub mod oled;
 pub mod options;
 pub mod preferences;
 pub mod sample;
