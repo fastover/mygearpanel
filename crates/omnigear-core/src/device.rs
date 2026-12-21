@@ -135,4 +135,12 @@ pub trait Device {
     fn wait_handles(&self) -> Vec<WaitHandle> {
         Vec::new()
     }
+
+    /// Tells whether the device holds its link open but is not connected to
+    /// a mouse yet (a mouse that is paired and asleep). The caller must not
+    /// talk to such a device, and [`DeviceEvent::Connected`] from it means
+    /// "connect again". The default is `false`.
+    fn is_waiting(&self) -> bool {
+        false
+    }
 }

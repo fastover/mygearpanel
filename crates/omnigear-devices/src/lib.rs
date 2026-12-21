@@ -31,21 +31,32 @@ pub fn connected_devices() -> Vec<Box<dyn Device + Send>> {
 /// to a device skips it when it looks for others.
 #[must_use]
 pub fn connected_devices_except(skip: &dyn Fn(u16, u16) -> bool) -> Vec<Box<dyn Device + Send>> {
-    connected_devices_noting(skip, &mut |_| {})
+    without_waiting(connected_devices_noting(skip, &mut |_| {}))
 }
 
-/// Returns every supported device that is connected and answers, except
-/// those `skip` names, like [`connected_devices_except`], and calls `note`
-/// with one line for every probe request that cost a timeout.
+/// Returns every supported device that is connected, except those `skip`
+/// names, like [`connected_devices_except`], and calls `note` with one line
+/// for every probe step that failed.
 ///
-/// A timeout makes the search slow, so a program can log where it came
-/// from.
+/// It also returns the devices that are asleep behind a receiver
+/// ([`Device::is_waiting`]): they hold the receiver open and tell when to
+/// look again, which only a program that keeps running can use. A failed
+/// step (a timeout, a busy device) may have left a device out, so such a
+/// program can also look again later.
 #[must_use]
 pub fn connected_devices_noting(
     skip: &dyn Fn(u16, u16) -> bool,
     note: &mut dyn FnMut(String),
 ) -> Vec<Box<dyn Device + Send>> {
     prefer_cable(found_devices(skip, note))
+}
+
+/// Leaves out devices that are asleep ([`Device::is_waiting`]).
+fn without_waiting(devices: Vec<Box<dyn Device + Send>>) -> Vec<Box<dyn Device + Send>> {
+    devices
+        .into_iter()
+        .filter(|device| !device.is_waiting())
+        .collect()
 }
 
 /// Keeps one device per vendor and product ID, the one on a cable when
@@ -66,7 +77,7 @@ fn prefer_cable(devices: Vec<Box<dyn Device + Send>>) -> Vec<Box<dyn Device + Se
 }
 
 /// Asks every driver for its devices, except those `skip` names; `note`
-/// gets a line for every probe that timed out.
+/// gets a line for every probe step that failed.
 #[cfg(windows)]
 fn found_devices(
     skip: &dyn Fn(u16, u16) -> bool,
@@ -98,11 +109,16 @@ mod tests {
     struct FakeDevice {
         info: DeviceInfo,
         connection: Connection,
+        waiting: bool,
     }
 
     impl FakeDevice {
         fn boxed(product_id: u16, connection: Connection) -> Box<dyn Device + Send> {
-            Box::new(Self {
+            Box::new(Self::new(product_id, connection))
+        }
+
+        fn new(product_id: u16, connection: Connection) -> Self {
+            Self {
                 info: DeviceInfo {
                     vendor_id: 0x046D,
                     product_id,
@@ -110,7 +126,8 @@ mod tests {
                     kind: DeviceKind::Mouse,
                 },
                 connection,
-            })
+                waiting: false,
+            }
         }
     }
 
@@ -129,6 +146,10 @@ mod tests {
 
         fn connection(&self) -> Connection {
             self.connection
+        }
+
+        fn is_waiting(&self) -> bool {
+            self.waiting
         }
 
         fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
@@ -180,6 +201,20 @@ mod tests {
             summary(&kept),
             [(0x40A9, Connection::Wireless), (0xC0FF, Connection::Wired)]
         );
+    }
+
+    #[test]
+    fn without_waiting_keeps_only_devices_that_answer() {
+        let mut asleep = FakeDevice::new(0x4099, Connection::Wireless);
+        asleep.waiting = true;
+        let devices: Vec<Box<dyn Device + Send>> = vec![
+            Box::new(asleep),
+            FakeDevice::boxed(0x40A9, Connection::Wireless),
+        ];
+
+        let kept = without_waiting(devices);
+
+        assert_eq!(summary(&kept), [(0x40A9, Connection::Wireless)]);
     }
 
     #[test]
