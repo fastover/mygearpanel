@@ -27,6 +27,19 @@ pub trait Transport {
     /// report could not be sent for another reason.
     fn write(&mut self, report: &[u8]) -> Result<()>;
 
+    /// Sends one HID feature report to the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Disconnected`](crate::Error::Disconnected) if the
+    /// device is gone and [`Error::Transport`](crate::Error::Transport) if
+    /// feature reports are not supported or sending fails.
+    fn write_feature(&mut self, _report: &[u8]) -> Result<()> {
+        Err(crate::Error::Transport {
+            message: "feature reports are not supported".to_owned(),
+        })
+    }
+
     /// Waits up to `timeout` for one report and copies it into `buf`.
     ///
     /// Returns the number of bytes written into `buf`.

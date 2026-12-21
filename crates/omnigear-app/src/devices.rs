@@ -1624,6 +1624,7 @@ mod tests {
                     lift_off: false,
                     dpi_xy: false,
                     battery: false,
+                    oled: None,
                 });
             }
             Ok(Capabilities {
@@ -1650,6 +1651,7 @@ mod tests {
                 lift_off: true,
                 dpi_xy: true,
                 battery: true,
+                oled: None,
             })
         }
 

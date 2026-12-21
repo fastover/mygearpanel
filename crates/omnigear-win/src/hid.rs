@@ -9,6 +9,7 @@
 //! Windows never opens a HID interface exclusively: other programs (and
 //! Windows itself, for mice and keyboards) may use it at the same time.
 
+use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::NonNull;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
-    HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps, PHIDP_PREPARSED_DATA,
+    HidD_GetAttributes, HidD_GetPreparsedData, HidD_SetFeature, HidP_GetCaps, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
     E_FAIL, ERROR_BAD_COMMAND, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE,
@@ -122,6 +123,7 @@ pub struct HidTransport {
     write_event: OwnedHandle,
     input_report_length: usize,
     output_report_length: usize,
+    feature_report_length: usize,
 }
 
 impl HidTransport {
@@ -140,6 +142,7 @@ impl HidTransport {
             handle,
             usize::from(caps.InputReportByteLength),
             usize::from(caps.OutputReportByteLength),
+            usize::from(caps.FeatureReportByteLength),
         )
     }
 
@@ -149,6 +152,7 @@ impl HidTransport {
         handle: OwnedHandle,
         input_report_length: usize,
         output_report_length: usize,
+        feature_report_length: usize,
     ) -> Result<Self, Error> {
         let mut transport = Self {
             read: PendingRead {
@@ -161,9 +165,28 @@ impl HidTransport {
             write_event: manual_reset_event()?,
             input_report_length,
             output_report_length,
+            feature_report_length,
         };
         transport.start_read()?;
         Ok(transport)
+    }
+
+    /// Returns the declared input report length in bytes, or `0` if none.
+    #[must_use]
+    pub const fn input_report_length(&self) -> usize {
+        self.input_report_length
+    }
+
+    /// Returns the declared output report length in bytes, or `0` if none.
+    #[must_use]
+    pub const fn output_report_length(&self) -> usize {
+        self.output_report_length
+    }
+
+    /// Returns the declared feature report length in bytes, or `0` if none.
+    #[must_use]
+    pub const fn feature_report_length(&self) -> usize {
+        self.feature_report_length
     }
 
     /// Returns the event that is signalled while a report is ready to be
@@ -342,6 +365,27 @@ impl omnigear_core::Transport for HidTransport {
             Err(omnigear_core::Error::Transport {
                 message: format!("wrote {written} of {} bytes", report.len()),
             })
+        }
+    }
+
+    fn write_feature(&mut self, report: &[u8]) -> omnigear_core::Result<()> {
+        if self.feature_report_length == 0 {
+            return Err(omnigear_core::Error::Transport {
+                message: "device has no feature reports".to_owned(),
+            });
+        }
+        let report = pad_report(report, self.feature_report_length)?;
+        let length = u32::try_from(report.len()).map_err(|_| omnigear_core::Error::Transport {
+            message: format!("feature report of {} bytes is too large", report.len()),
+        })?;
+        // SAFETY: `self.handle` is an open HID handle; `report` is a live
+        // buffer of `length` bytes for the duration of the synchronous call.
+        let ok =
+            unsafe { HidD_SetFeature(raw(&self.handle), report.as_ptr().cast::<c_void>(), length) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(transport_error(&windows::core::Error::from_thread()))
         }
     }
 
@@ -883,7 +927,7 @@ mod tests {
             FILE_FLAG_OVERLAPPED,
         )
         .unwrap();
-        let collection = HidTransport::from_handle(handle, input, output).unwrap();
+        let collection = HidTransport::from_handle(handle, input, output, 0).unwrap();
         (collection, device)
     }
 
@@ -1013,6 +1057,18 @@ mod tests {
         let (collection, _device) = loopback(4, 4);
 
         assert_eq!(collection.wait_handles(), [collection.read_event()]);
+    }
+
+    #[test]
+    fn write_feature_on_collection_without_feature_reports_is_rejected() {
+        let (mut collection, _device) = loopback(4, 4);
+
+        let result = collection.write_feature(&[0x61, 0x00]);
+
+        assert!(matches!(
+            result,
+            Err(omnigear_core::Error::Transport { .. })
+        ));
     }
 
     #[test]

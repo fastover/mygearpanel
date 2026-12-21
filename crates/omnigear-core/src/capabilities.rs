@@ -259,6 +259,24 @@ impl DpiRange {
     }
 }
 
+/// Dimensions of a monochrome OLED display on a device, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OledSpec {
+    /// Width of the display in pixels.
+    pub width: u16,
+    /// Height of the display in pixels.
+    pub height: u16,
+}
+
+impl OledSpec {
+    /// Returns the number of bytes in a 1-bit monochrome bitmap for this
+    /// display.
+    #[must_use]
+    pub fn buffer_len(self) -> usize {
+        (usize::from(self.width) * usize::from(self.height)).div_ceil(8)
+    }
+}
+
 /// The settings a device supports and the limits of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
@@ -272,6 +290,8 @@ pub struct Capabilities {
     pub dpi_xy: bool,
     /// Whether the device reports a battery.
     pub battery: bool,
+    /// Monochrome OLED display dimensions, or `None` if the device has none.
+    pub oled: Option<OledSpec>,
 }
 
 #[cfg(test)]
@@ -420,6 +440,16 @@ mod tests {
             matches!(&error, Error::InvalidValue { reason, .. } if reason.contains("below its start")),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn oled_spec_buffer_len_for_128x40_is_640() {
+        let spec = OledSpec {
+            width: 128,
+            height: 40,
+        };
+
+        assert_eq!(spec.buffer_len(), 640);
     }
 
     #[test]

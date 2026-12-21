@@ -98,6 +98,17 @@ and the path Windows gives it.
 046d:c54d ff00:0002 \\?\HID#VID_046D&PID_C54D&MI_02&Col02#c&3b871a59&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}
 ```
 
+### `omnigear hid caps <VID:PID> <USAGE_PAGE[:USAGE]>`
+
+Opens the matching collection without sending any report and prints its
+declared input, output and feature report lengths in bytes.
+
+```text
+> omnigear hid caps 1038:1610 ffc0:0001
+using \\?\HID#VID_1038&PID_1610&MI_01#...
+input=65 output=65 feature=643
+```
+
 ### `omnigear hid send <VID:PID> <USAGE_PAGE[:USAGE]> <HEX BYTES>`
 
 Writes one report to the first collection with these IDs and usage page
@@ -111,6 +122,21 @@ receiver. Only the chosen collection is read.
 using \\?\HID#VID_046D&PID_C54D&MI_02&Col01#...
 > 10 01 00 1a 00 00 5a
 < 10 01 8f 00 1a 08 00
+```
+
+Send only requests whose effect is known: never anything that writes
+firmware or device memory (see [CONTRIBUTING.md](../CONTRIBUTING.md),
+"Firmware").
+
+### `omnigear hid feature <VID:PID> <USAGE_PAGE[:USAGE]> <HEX BYTES>`
+
+Sends one HID feature report (`HidD_SetFeature`) to the matching collection,
+padding shorter reports with zeros up to the declared feature report length.
+
+```text
+> omnigear hid feature 1038:1610 ffc0:0001 00 61 00
+using \\?\HID#VID_1038&PID_1610&MI_01#...
+> 00 61 00 (3 bytes)
 ```
 
 Send only requests whose effect is known: never anything that writes
