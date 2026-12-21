@@ -20,6 +20,7 @@ pub(crate) const PL: Strings = Strings {
     not_connected_hint: "Urządzenie jest uśpione, wyłączone albo poza zasięgiem. Te wartości \
                          zostaną ustawione, gdy znów się połączy.",
     battery_level,
+    battery_not_connected,
     dpi_separate_xy: "Osobno dla osi X i Y",
     lift_off: "Odległość od powierzchni (LOD)",
     lift_off_hint: "Jak wysoko można unieść mysz, zanim przestanie śledzić ruch.",
@@ -95,6 +96,10 @@ pub(crate) const PL: Strings = Strings {
     tray_exit: "Zakończ",
     low_battery_title: "Niski poziom baterii",
 };
+
+fn battery_not_connected(name: &str, percent: u8) -> String {
+    format!("{name}: brak połączenia, ostatnio {percent}%")
+}
 
 fn battery_level(percent: u8, charging: bool) -> String {
     if charging {

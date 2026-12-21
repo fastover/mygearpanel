@@ -212,6 +212,10 @@ mod tests {
             (english.battery_level)(85, true),
             (polish.battery_level)(85, true)
         );
+        assert_ne!(
+            (english.battery_not_connected)("x", 85),
+            (polish.battery_not_connected)("x", 85)
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub(crate) const EN: Strings = Strings {
     not_connected_hint: "The device is asleep, off or out of range. These values are applied \
                          when it connects again.",
     battery_level,
+    battery_not_connected,
     dpi_separate_xy: "Separate X and Y",
     lift_off: "Lift-off distance (LOD)",
     lift_off_hint: "How high the mouse can be lifted before it stops tracking.",
@@ -93,6 +94,10 @@ pub(crate) const EN: Strings = Strings {
     tray_exit: "Exit",
     low_battery_title: "Low battery",
 };
+
+fn battery_not_connected(name: &str, percent: u8) -> String {
+    format!("{name}: not connected, last {percent}%")
+}
 
 fn battery_level(percent: u8, charging: bool) -> String {
     if charging {
