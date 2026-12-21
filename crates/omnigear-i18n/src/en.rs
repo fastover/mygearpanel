@@ -104,6 +104,17 @@ pub(crate) const EN: Strings = Strings {
     tray_exit: "Exit",
     tray_more,
     low_battery_title: "Low battery",
+    oled_display: "OLED display",
+    oled_live_stats: "Show live stats on OLED",
+    oled_refresh_interval: "Refresh interval",
+    oled_metrics: "Shown values (up to 4)",
+    oled_metric_clock: "Clock",
+    oled_metric_battery: "Connected device battery",
+    oled_metric_cpu_load: "CPU load",
+    oled_metric_ram: "RAM usage",
+    oled_metric_gpu_temp: "NVIDIA GPU temperature",
+    oled_stay_light_hint: "Clock refreshes once a minute, battery follows events, updates pause \
+                           while locked or asleep, and turning it off clears the display to black.",
 };
 
 fn tray_more(count: usize) -> String {

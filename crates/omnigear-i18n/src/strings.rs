@@ -262,4 +262,28 @@ pub struct Strings {
     pub tray_more: fn(usize) -> String,
     /// Title of the low-battery notification: "Low battery".
     pub low_battery_title: &'static str,
+    /// Title of the OLED card on a keyboard page: "OLED display".
+    pub oled_display: &'static str,
+    /// Switch that turns live stats on the keyboard's OLED display on or off:
+    /// "Show live stats on OLED".
+    pub oled_live_stats: &'static str,
+    /// Caption above the OLED refresh interval picker: "Refresh interval".
+    pub oled_refresh_interval: &'static str,
+    /// Caption above the OLED metric toggles: "Shown values (up to 4)".
+    pub oled_metrics: &'static str,
+    /// OLED metric label for the local clock: "Clock".
+    pub oled_metric_clock: &'static str,
+    /// OLED metric label for the battery of a connected OmniGear device:
+    /// "Connected device battery".
+    pub oled_metric_battery: &'static str,
+    /// OLED metric label for CPU utilization: "CPU load".
+    pub oled_metric_cpu_load: &'static str,
+    /// OLED metric label for RAM utilization: "RAM usage".
+    pub oled_metric_ram: &'static str,
+    /// OLED metric label for NVIDIA GPU temperature: "NVIDIA GPU temperature".
+    pub oled_metric_gpu_temp: &'static str,
+    /// Hint under the OLED controls explaining the refresh behaviour:
+    /// "Clock refreshes once a minute, battery follows events, updates pause
+    /// while locked or asleep, and turning it off clears the display to black."
+    pub oled_stay_light_hint: &'static str,
 }

@@ -18,9 +18,10 @@ use crate::devices::{
     DeviceFailure, DeviceView, FailedAction, FailureReason, SaveFailure, VendorApp,
 };
 use crate::gallery::{self, Gallery, GalleryMsg};
+use crate::keyboard_page;
 use crate::low_battery::LowBatteryWatch;
 use crate::mouse_page;
-use crate::oled::OledConfig;
+use crate::oled::{OledConfig, OledInterval, OledMetric};
 use crate::preferences::Preferences;
 use crate::settings_store::DeviceKey;
 use crate::updates::{self, UpdateResult, UpdateStatus};
@@ -285,6 +286,12 @@ pub enum Msg {
     SetStartWithWindows(bool),
     /// The user asked for the folder of the diagnostic log.
     OpenLogFolder,
+    /// The user turned OLED live stats on (`true`) or off for a device.
+    SetOledEnabled(DeviceKey, bool),
+    /// The user picked an OLED refresh interval for a device.
+    SetOledInterval(DeviceKey, OledInterval),
+    /// The user toggled one OLED metric on or off for a device.
+    ToggleOledMetric(DeviceKey, OledMetric),
     /// The desktop session locked or went to sleep (`true`), or unlocked and woke (`false`).
     SessionPaused(bool),
 }
@@ -386,16 +393,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Effect {
         }
         Msg::DevicesChanged(views) => devices_changed(model, views),
         Msg::ApplyFailed(failure) => {
-            let dpi_failed = matches!(
-                failure.setting,
-                Some(SettingKind::Dpi | SettingKind::DpiXy) | None
-            );
-            if dpi_failed {
-                model.pending_dpi.retain(|&(key, ..)| key != failure.device);
-            }
-            if !is_link_failure_of_worker(failure) {
-                model.device_problem = Some(DeviceProblem::Failed(failure));
-            }
+            apply_failed(model, failure);
             Effect::None
         }
         Msg::SaveFailed(failure) => {
@@ -427,6 +425,17 @@ pub fn update(model: &mut Model, msg: Msg) -> Effect {
         Msg::SetStartWithWindows(on) => {
             model.preferences.start_with_windows = on;
             Effect::SetStartWithWindows(on)
+        }
+        Msg::SetOledEnabled(device, enabled) => update_oled(model, device, |cfg| {
+            cfg.enabled = enabled;
+            true
+        }),
+        Msg::SetOledInterval(device, interval) => update_oled(model, device, |cfg| {
+            cfg.interval = interval;
+            true
+        }),
+        Msg::ToggleOledMetric(device, metric) => {
+            update_oled(model, device, |cfg| cfg.toggle_metric(metric))
         }
         Msg::SessionPaused(paused) => Effect::SetSessionPaused(paused),
     }
@@ -739,6 +748,35 @@ fn shown_dpi_xy(model: &Model, view: &DeviceView) -> Option<(Dpi, Dpi)> {
         .or_else(|| mouse_page::dpi_xy(view))
 }
 
+/// Records a failed device action, clearing stale pending DPI values.
+fn apply_failed(model: &mut Model, failure: DeviceFailure) {
+    let dpi_failed = matches!(
+        failure.setting,
+        Some(SettingKind::Dpi | SettingKind::DpiXy) | None
+    );
+    if dpi_failed {
+        model.pending_dpi.retain(|&(key, ..)| key != failure.device);
+    }
+    if !is_link_failure_of_worker(failure) {
+        model.device_problem = Some(DeviceProblem::Failed(failure));
+    }
+}
+
+/// Applies `change` to the OLED config of `device`; saves and notifies the
+/// worker when `change` returns `true`.
+fn update_oled(
+    model: &mut Model,
+    device: DeviceKey,
+    change: impl FnOnce(&mut OledConfig) -> bool,
+) -> Effect {
+    let mut config = model.preferences.oled_config(device);
+    if !change(&mut config) {
+        return Effect::None;
+    }
+    model.preferences.set_oled_config(device, config.clone());
+    Effect::UpdateOled(device, config)
+}
+
 /// Shows one slider per axis, or one for both; going back to one slider
 /// sets Y to X, so the mouse matches the screen.
 fn set_separate_xy(model: &mut Model, device: DeviceKey, separate: bool) -> Effect {
@@ -760,8 +798,8 @@ fn set_separate_xy(model: &mut Model, device: DeviceKey, separate: bool) -> Effe
 
 fn device_tabs(view: &DeviceView) -> Vec<DeviceTab> {
     match view.info.kind {
-        DeviceKind::Mouse => vec![DeviceTab::Settings],
-        DeviceKind::Keyboard | DeviceKind::Headset => Vec::new(),
+        DeviceKind::Mouse | DeviceKind::Keyboard => vec![DeviceTab::Settings],
+        DeviceKind::Headset => Vec::new(),
     }
 }
 
@@ -922,11 +960,17 @@ fn main_page(model: &Model) -> Element<Msg> {
             }
             if let Some(active) = tabs.get(model.selected_tab) {
                 match active {
-                    DeviceTab::Settings => {
-                        let separate = model.separate_xy.contains(&view.key);
-                        let dpi = shown_dpi_xy(model, view);
-                        sections.push(mouse_page::settings(view, dpi, separate, strings));
-                    }
+                    DeviceTab::Settings => match view.info.kind {
+                        DeviceKind::Keyboard => {
+                            let oled = model.preferences.oled_config(view.key);
+                            sections.push(keyboard_page::settings(view, &oled, strings));
+                        }
+                        DeviceKind::Mouse | DeviceKind::Headset => {
+                            let separate = model.separate_xy.contains(&view.key);
+                            let dpi = shown_dpi_xy(model, view);
+                            sections.push(mouse_page::settings(view, dpi, separate, strings));
+                        }
+                    },
                 }
             }
         }
@@ -1738,6 +1782,82 @@ mod tests {
         assert!(
             !texts.contains(&strings.rates_wired.to_owned()),
             "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_page_renders_oled_controls_and_disables_when_disconnected() {
+        let make = |connection| DeviceView {
+            key: DeviceKey::new(0x1038, 0x1610),
+            info: DeviceInfo {
+                vendor_id: 0x1038,
+                product_id: 0x1610,
+                name: "Apex Pro".to_owned(),
+                kind: DeviceKind::Keyboard,
+            },
+            connection,
+            last_connection: omnigear_core::Connection::Wired,
+            capabilities: omnigear_core::Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: Some(omnigear_core::OledSpec {
+                    width: 128,
+                    height: 40,
+                }),
+            },
+            supported: Vec::new(),
+            settings: Vec::new(),
+            battery: None,
+        };
+        let connected = model_with(make(Some(omnigear_core::Connection::Wired)));
+        let disconnected = model_with(make(None));
+        let strings = connected.strings();
+
+        assert!(texts(&connected).contains(&strings.oled_live_stats.to_owned()));
+        assert!(
+            messages(&connected)
+                .iter()
+                .any(|msg| matches!(msg, Msg::SetOledEnabled(..)))
+        );
+        assert!(
+            !messages(&disconnected)
+                .iter()
+                .any(|msg| matches!(msg, Msg::SetOledEnabled(..)))
+        );
+    }
+
+    #[test]
+    fn toggle_fifth_oled_metric_is_ignored_and_saves_nothing() {
+        let key = DeviceKey::new(0x1038, 0x1610);
+        let mut model = Model::default();
+
+        // Default already has 4 metrics: Clock, DeviceBattery, CpuLoad, RamUsage.
+        let effect = update(
+            &mut model,
+            Msg::ToggleOledMetric(key, crate::oled::OledMetric::GpuTemp),
+        );
+
+        assert_eq!(effect, Effect::None);
+        assert_eq!(model.preferences.oled_config(key).metrics().len(), 4);
+
+        let remove = update(
+            &mut model,
+            Msg::ToggleOledMetric(key, crate::oled::OledMetric::Clock),
+        );
+        assert!(matches!(remove, Effect::UpdateOled(..)));
+        let add = update(
+            &mut model,
+            Msg::ToggleOledMetric(key, crate::oled::OledMetric::GpuTemp),
+        );
+        assert!(matches!(add, Effect::UpdateOled(..)));
+        assert!(
+            model
+                .preferences
+                .oled_config(key)
+                .contains(crate::oled::OledMetric::GpuTemp)
         );
     }
 

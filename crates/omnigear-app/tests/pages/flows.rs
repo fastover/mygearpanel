@@ -9,6 +9,7 @@ use omnigear_app::app::{
     self, Effect, Model, Msg, Page, UpdateState, WINDOW_MIN_SIZE, WINDOW_SIZE,
 };
 use omnigear_app::devices::{DeviceFailure, DeviceView, FailedAction, FailureReason};
+use omnigear_app::oled::{OledInterval, OledMetric};
 use omnigear_app::preferences::Preferences;
 use omnigear_app::sample::{SampleState, devices_in};
 use omnigear_app::updates::UpdateStatus;
@@ -18,7 +19,7 @@ use omnigear_ui::canvas::DrawCall;
 use omnigear_ui::element::WidgetId;
 use omnigear_ui::{InputEvent, Key, Point, Program, RecordingCanvas, Theme};
 
-use crate::states::{many_mice, mouse};
+use crate::states::{many_mice, mouse, steelseries_keyboard};
 
 /// The app in a window: send it events, read what it paints and asks for.
 struct TestApp {
@@ -757,4 +758,73 @@ fn many_devices_tab_scrolls_the_sidebar_to_the_focused_one() {
     assert_eq!(app.clickables(&name).len(), 1);
     app.key(Key::Activate);
     assert_eq!(app.model().selected_device, last);
+}
+
+#[test]
+fn keyboard_oled_switch_toggles_by_mouse_and_keyboard() {
+    let keyboard = steelseries_keyboard();
+    let key = keyboard.key;
+    let mut app = TestApp::new(vec![keyboard]);
+    let strings = app.strings();
+
+    // Off by default: interval and metrics cannot be toggled yet.
+    assert!(!app.model().preferences.oled_config(key).enabled);
+    assert_eq!(app.clickables("5 s"), []);
+    assert_eq!(app.clickables(strings.oled_metric_clock), []);
+
+    // Turn on by mouse click.
+    app.click(strings.oled_live_stats);
+    let enabled_cfg = app.model().preferences.oled_config(key);
+    assert!(enabled_cfg.enabled);
+    assert_eq!(
+        app.effects(),
+        [Effect::UpdateOled(key, enabled_cfg.clone())]
+    );
+    assert_eq!(app.clickables("5 s").len(), 1);
+    assert_eq!(app.clickables(strings.oled_metric_clock).len(), 1);
+
+    // Turn back off by keyboard focus + Activate.
+    app.focus(|msg| *msg == Msg::SetOledEnabled(key, false));
+    app.key(Key::Activate);
+    let disabled_cfg = app.model().preferences.oled_config(key);
+    assert!(!disabled_cfg.enabled);
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, disabled_cfg)]);
+    assert_eq!(app.clickables("5 s"), []);
+}
+
+#[test]
+fn keyboard_oled_interval_and_metrics_change_by_mouse_and_keyboard() {
+    let keyboard = steelseries_keyboard();
+    let key = keyboard.key;
+    let mut app = TestApp::new(vec![keyboard]);
+    let strings = app.strings();
+
+    app.click(strings.oled_live_stats);
+    app.effects();
+
+    // Change interval to 5 s by mouse, then 10 s by keyboard.
+    app.click("5 s");
+    let cfg = app.model().preferences.oled_config(key);
+    assert_eq!(cfg.interval, OledInterval::Ms5000);
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
+
+    app.focus(|msg| *msg == Msg::SetOledInterval(key, OledInterval::Ms10000));
+    app.key(Key::Activate);
+    let cfg = app.model().preferences.oled_config(key);
+    assert_eq!(cfg.interval, OledInterval::Ms10000);
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
+
+    // Default has 4 metrics on, so GPU temperature is disabled until one is turned off.
+    assert_eq!(app.clickables(strings.oled_metric_gpu_temp), []);
+    app.click(strings.oled_metric_clock);
+    let cfg = app.model().preferences.oled_config(key);
+    assert!(!cfg.contains(OledMetric::Clock));
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
+
+    // Now GPU temperature can be turned on by keyboard.
+    app.focus(|msg| *msg == Msg::ToggleOledMetric(key, OledMetric::GpuTemp));
+    app.key(Key::Activate);
+    let cfg = app.model().preferences.oled_config(key);
+    assert!(cfg.contains(OledMetric::GpuTemp));
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
 }

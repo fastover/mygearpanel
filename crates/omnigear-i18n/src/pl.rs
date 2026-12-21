@@ -106,6 +106,18 @@ pub(crate) const PL: Strings = Strings {
     tray_exit: "Zakończ",
     tray_more,
     low_battery_title: "Niski poziom baterii",
+    oled_display: "Ekran OLED",
+    oled_live_stats: "Pokazuj statystyki na ekranie OLED",
+    oled_refresh_interval: "Częstotliwość odświeżania",
+    oled_metrics: "Wyświetlane wartości (do 4)",
+    oled_metric_clock: "Zegar",
+    oled_metric_battery: "Bateria podłączonego urządzenia",
+    oled_metric_cpu_load: "Obciążenie CPU",
+    oled_metric_ram: "Użycie RAM",
+    oled_metric_gpu_temp: "Temperatura GPU NVIDIA",
+    oled_stay_light_hint: "Zegar odświeża się raz na minutę, bateria reaguje na zdarzenia, \
+                           aktualizacje zatrzymują się podczas blokady lub uśpienia, a wyłączenie \
+                           czyści ekran do czerni.",
 };
 
 fn tray_more(count: usize) -> String {

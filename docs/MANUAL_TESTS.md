@@ -110,6 +110,15 @@ still to be done by hand.
     package was downloading) the page says "Could not update: no data for 30
     seconds" with a "Try again" button. Connect the internet and click it:
     the update is installed.
+21. **OLED live stats, lock and sleep.** With a SteelSeries Apex Pro plugged
+    in and SteelSeries GG closed, open the keyboard page, turn "Show live stats
+    on OLED" on and pick values (e.g. Clock, Battery, CPU, RAM or NVIDIA GPU).
+    The OLED updates at the chosen interval. Lock the session (`Win+L`) or put
+    the computer to sleep: the display clears to black and stops updating.
+    Unlock or wake: the live stats redraw (even if the battery level did not
+    change). Turn the switch off or exit OmniGear: the display clears to black.
+    *(Note: on a laptop with both integrated and discrete NVIDIA graphics,
+    enabling NVIDIA GPU temperature may wake the discrete GPU.)*
 
 ## Results
 
@@ -141,3 +150,4 @@ owner's desktop with a real mouse. "Not yet run" marks what is left.
 | 18 Failed download | sandbox, 2026-12-22, a missing package instead of no network: OK, the reason and "Try again" show; without a network: not yet run |
 | 19 Failed install | sandbox, 2026-12-22: OK, 0.1.0 starts again with the message, no retry at the next start, the next try installs 0.2.0 |
 | 20 Silent connection | sandbox, 2026-12-22, a local server that goes silent, limit shortened to 5 s: OK, the check and the download give up with the message, "Try again" installs the update; with the internet cut behind a router: not yet run |
+| 21 OLED live stats, lock and sleep | contributor's desktop (Apex Pro `1038:1610`), 2026-12-21: OK, OLED clears to black on sleep and app exit and redraws on wake; lock (`Win+L`): not yet run; dual-GPU laptop check: not yet run |

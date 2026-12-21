@@ -98,6 +98,21 @@ pub fn states(language: Language) -> Vec<State> {
             main(vec![steelseries_keyboard()], vec![gg]),
         ),
         (
+            "keyboard-oled-off",
+            main(vec![steelseries_keyboard()], Vec::new()),
+        ),
+        (
+            "keyboard-oled-on",
+            main(
+                vec![steelseries_keyboard()],
+                vec![Msg::SetOledEnabled(steelseries_keyboard().key, true)],
+            ),
+        ),
+        (
+            "keyboard-not-connected",
+            main(vec![disconnected_keyboard()], Vec::new()),
+        ),
+        (
             "separate-xy",
             main(vec![mouse()], vec![Msg::SetSeparateXy(mouse().key, true)]),
         ),
@@ -121,7 +136,7 @@ pub fn mouse() -> DeviceView {
 }
 
 /// Returns a sample wired SteelSeries Apex Pro keyboard.
-fn steelseries_keyboard() -> DeviceView {
+pub fn steelseries_keyboard() -> DeviceView {
     DeviceView {
         key: DeviceKey::new(0x1038, 0x1610),
         info: DeviceInfo {
@@ -147,6 +162,13 @@ fn steelseries_keyboard() -> DeviceView {
         settings: Vec::new(),
         battery: None,
     }
+}
+
+/// Returns the sample SteelSeries Apex Pro keyboard while not connected.
+fn disconnected_keyboard() -> DeviceView {
+    let mut keyboard = steelseries_keyboard();
+    keyboard.connection = None;
+    keyboard
 }
 
 /// Returns the states of the settings page, by name.

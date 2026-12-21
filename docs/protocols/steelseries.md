@@ -50,7 +50,11 @@ Windows HID collection `MI_01` (`0xFFC0:0x0001`) declares unnumbered reports
     model table.
   - The update is volatile (RAM framebuffer only); it does not write to
     onboard flash or persistent device memory.
-  - Sending all-zero pixel bytes (`00 61 00 ... 00`) clears the OLED screen.
+  - Sending all-zero pixel bytes (`00 61 00 ... 00`) clears the OLED screen
+    to black. On `1038:1610` the keyboard does not automatically restore its
+    boot logo or a stored onboard picture after a blank frame; the screen stays
+    black until another frame is sent or the keyboard is unplugged and
+    reconnected (verified on real hardware).
 - Source: [S1], [S2]
 
 ## Open questions
