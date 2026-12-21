@@ -80,7 +80,11 @@ nibbles comes from [S1][S2][S3][S7] and our capture: requests with
   A report with software ID 0 is an event sent by the device on its own, not
   a reply [S1]. Logitech's page gives the same purpose for the software
   ID: several programs share one device and each one recognises its own
-  replies [S12].
+  replies [S12]. OmniGear uses A, B and 1..7 in turn, a new one for every
+  request; 8, 9, C, D, E and F belong to other programs seen on the owner's
+  mouse. A reply does not say which request it answers, so with one fixed ID
+  the late reply to a request that timed out was taken for the reply to the
+  same request sent again, and every later reply was one off.
 - **Multi-byte numbers are big-endian** (DPI, feature IDs, bit fields)
   [S2][S3].
 - **Every program sees every reply.** On Windows several programs may hold
@@ -479,8 +483,9 @@ Observed once over the receiver with G HUB closed, all in the
   60 s while the mouse is awake and every 7 to 13 s
   while it sleeps, it reads receiver registers `0xB5` and `0x00` and
   writes receiver register `0x02`; while the mouse is awake it also reads
-  ping, device name, battery and DPI. OmniGear uses software ID `0x0A`
-  and G HUB uses 8, so replies to the three programs never collide.
+  ping, device name, battery and DPI. G HUB uses 8 and OmniGear none
+  of these ("Software ID" above), so replies to the three programs never
+  collide.
   After each `0x02` write the receiver sends a 0x41 again (`0x22` or
   `0xA2` while awake, `0x62` while asleep); OmniGear's driver sees the
   same link state as before and treats it as a repeat, not a reconnect.
@@ -594,6 +599,10 @@ Notes:
 - **Discovery cost.** Every Logitech interface with an `FF00` usage
   `0x0002` collection that does not answer the ping costs one request
   timeout (1 s) during discovery.
+- **Slow first reply.** A mouse that rested a while may answer the first
+  request only after more than the request timeout of 1 s (1.3 s seen at an
+  app start, over the receiver). That connect fails with a timeout; the app
+  tries again.
 - **Mouse asleep at discovery.** A paired mouse whose connect fails with
   the HID++ 1.0 error `0x08` "unknown device" (asleep, off, on the cable)
   is returned as a waiting device: it keeps the receiver open, sends

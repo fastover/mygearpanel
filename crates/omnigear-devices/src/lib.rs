@@ -45,7 +45,7 @@ pub fn connected_devices_except(skip: &dyn Fn(u16, u16) -> bool) -> Vec<Box<dyn 
 /// It also returns the devices that are asleep behind a receiver
 /// ([`Device::is_waiting`]): they hold the receiver open and tell when to
 /// look again, which only a program that keeps running can use. A failed
-/// step (a timeout, a busy device) may have left a device out, so such a
+/// step (a timeout, an error reply) may have left a device out, so such a
 /// program can also look again later.
 #[must_use]
 pub fn connected_devices_noting(

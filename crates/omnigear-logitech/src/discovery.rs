@@ -8,11 +8,11 @@ use std::ops::RangeInclusive;
 
 use omnigear_core::{Connection, Error, Result, Transport};
 
-use crate::driver::{FEATURE_ROOT_INDEX, LogitechMouse, exchange, exchange_report};
+use crate::driver::{FEATURE_ROOT_INDEX, LogitechMouse, exchange, exchange_report, is_unsupported};
 use crate::models::model_for;
 use crate::protocol::{
     PingReply, Request, decode_pairing_information, decode_ping, encode_pairing_information,
-    encode_ping, is_busy, is_register_reply_to,
+    encode_ping, is_register_reply_to,
 };
 
 /// Device index of a receiver itself, or of a device on a cable.
@@ -71,7 +71,7 @@ pub fn find_mice_except<T: Transport>(
 /// Finds the mice reachable through one HID interface, like
 /// [`find_mice_except`], and calls `note` with one line for every step that
 /// failed (an open, the ping, a pairing read or a connect): it timed out,
-/// the transport broke or the mouse was busy.
+/// the transport broke or the answer was an error or made no sense.
 ///
 /// A device may be left out because of such a failure, so a caller can look
 /// again later; a timeout also makes discovery slow (logitech.md,
@@ -93,10 +93,9 @@ pub fn find_mice_noting<T: Transport>(
     let mut failed = |what: &str, error: &Error| {
         let how = match error {
             Error::Timeout => "timed out".to_owned(),
-            error if is_busy(error) || matches!(error, Error::Transport { .. }) => {
-                format!("failed: {error}")
-            }
-            _ => return,
+            Error::Disconnected => return,
+            error if is_unsupported(error) => return,
+            error => format!("failed: {error}"),
         };
         note(format!("probe of {product_id:04X}: {what} {how}"));
     };

@@ -5,6 +5,7 @@
 //! connect. Byte layouts live in `protocol.rs`; the facts behind them, in
 //! `docs/protocols/logitech.md`.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -15,18 +16,22 @@ use omnigear_core::{
 
 use crate::models::{MODELS, Model, VENDOR_ID};
 use crate::protocol::{
-    ADJUSTABLE_DPI_EXT, DEVICE_NAME, Notification, ONBOARD_PROFILES, OnboardMode, REPORT_RATE_EXT,
-    Request, Response, UNIFIED_BATTERY, WIRELESS_DEVICE_STATUS, decode_battery, decode_dpi,
-    decode_dpi_ranges, decode_get_feature, decode_lift_off, decode_name, decode_name_length,
-    decode_notification, decode_onboard_mode, decode_rate, decode_rate_list, decode_response,
-    decode_sensor_capabilities, dpi_list_page_data, encode_get_dpi, encode_get_dpi_list,
-    encode_get_feature, encode_get_rate, encode_get_sensor_capabilities, encode_request,
-    encode_set_dpi, encode_set_lift_off, encode_set_onboard_mode, encode_set_rate, is_reply_to,
-    name_part,
+    ADJUSTABLE_DPI_EXT, DEVICE_NAME, INVALID_SUB_ID, Notification, ONBOARD_PROFILES, OnboardMode,
+    REPORT_RATE_EXT, Request, Response, UNIFIED_BATTERY, WIRELESS_DEVICE_STATUS, decode_battery,
+    decode_dpi, decode_dpi_ranges, decode_get_feature, decode_lift_off, decode_name,
+    decode_name_length, decode_notification, decode_onboard_mode, decode_rate, decode_rate_list,
+    decode_response, decode_sensor_capabilities, dpi_list_page_data, encode_get_dpi,
+    encode_get_dpi_list, encode_get_feature, encode_get_rate, encode_get_sensor_capabilities,
+    encode_request, encode_set_dpi, encode_set_lift_off, encode_set_onboard_mode, encode_set_rate,
+    is_reply_to, name_part,
 };
 
-/// Software ID of OmniGear's requests; replies echo it (1..=15, see logitech.md).
-const SOFTWARE_ID: u8 = 0x0A;
+/// Software IDs of OmniGear's requests, used in turn; replies echo them, so
+/// a late reply to a request that timed out never answers the next one.
+/// The IDs left out belong to other programs (logitech.md, "Software ID").
+const SOFTWARE_IDS: [u8; 9] = [0x0A, 0x0B, 1, 2, 3, 4, 5, 6, 7];
+/// Start of the message for a mouse without a required feature.
+const MISSING_FEATURE: &str = "the mouse has no feature";
 /// How long one request waits for its reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 /// Largest report the driver reads (a long report has 20 bytes).
@@ -237,7 +242,7 @@ impl<T: Transport> LogitechMouse<T> {
     fn require_feature(&mut self, feature_id: u16, name: &str) -> Result<u8> {
         self.feature_index(feature_id)?
             .ok_or_else(|| Error::Protocol {
-                message: format!("the mouse has no feature 0x{feature_id:04x} ({name})"),
+                message: format!("{MISSING_FEATURE} 0x{feature_id:04x} ({name})"),
             })
     }
 
@@ -604,6 +609,33 @@ struct Features {
     wireless_status: Option<u8>,
 }
 
+/// Tells whether `error` means that the device lacks a required feature or
+/// does not speak HID++ 2.0 at all: it is no mouse the driver supports, and
+/// asking again would not change that.
+///
+/// Core's [`Error`] has no kind of its own for it, because only discovery
+/// tells it from the other protocol errors.
+pub(crate) fn is_unsupported(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Protocol { message }
+            if message.starts_with(MISSING_FEATURE) || message.contains(INVALID_SUB_ID)
+    )
+}
+
+/// Returns the software ID for the next request of this thread.
+///
+/// The turn belongs to the thread and not to one mouse, because a mouse
+/// that did not answer in time is connected again as a new one.
+fn next_software_id() -> u8 {
+    thread_local! {
+        static NEXT: Cell<usize> = const { Cell::new(0) };
+    }
+    let index = NEXT.get();
+    NEXT.set((index + 1) % SOFTWARE_IDS.len());
+    SOFTWARE_IDS[index]
+}
+
 /// Sends one request and waits for its answer, at most [`REQUEST_TIMEOUT`].
 ///
 /// Returns the answer report (a reply or an error reply, still to be
@@ -613,7 +645,7 @@ pub(crate) fn exchange<T: Transport>(
     request: &Request,
     skipped: impl FnMut(&[u8]),
 ) -> Result<Vec<u8>> {
-    let report = encode_request(request, SOFTWARE_ID)?;
+    let report = encode_request(request, next_software_id())?;
     exchange_report(
         transport,
         &report,
