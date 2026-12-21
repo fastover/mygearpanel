@@ -7,9 +7,15 @@
 #![forbid(unsafe_code)]
 
 use omnigear_core::{Connection, Device};
+/// Executable names of Logitech G HUB processes.
+#[cfg(windows)]
+pub use omnigear_logitech::VENDOR_APP_PROCESSES as LOGITECH_APP_PROCESSES;
 /// The USB vendor ID of Logitech.
 #[cfg(windows)]
 pub use omnigear_logitech::VENDOR_ID as LOGITECH_VENDOR_ID;
+/// Executable names of SteelSeries GG processes.
+#[cfg(windows)]
+pub use omnigear_steelseries::VENDOR_APP_PROCESSES as STEELSERIES_APP_PROCESSES;
 /// The USB vendor ID of SteelSeries.
 #[cfg(windows)]
 pub use omnigear_steelseries::VENDOR_ID as STEELSERIES_VENDOR_ID;

@@ -28,7 +28,7 @@ use omnigear_core::{
     SettingKind, WaitHandle,
 };
 
-use crate::devices::{DeviceView, Environment, WaitOutcome};
+use crate::devices::{DeviceView, Environment, VendorApp, WaitOutcome};
 use crate::sample::sample_mouse;
 use crate::settings_store::DeviceKey;
 use crate::wake::Wake;
@@ -306,8 +306,8 @@ impl Environment for SimulatedEnvironment {
         found
     }
 
-    fn watch_g_hub(&mut self) -> Option<WaitHandle> {
-        None
+    fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)> {
+        Vec::new()
     }
 
     fn arrival_handle(&mut self) -> Option<WaitHandle> {

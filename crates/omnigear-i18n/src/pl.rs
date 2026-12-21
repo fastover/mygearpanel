@@ -34,6 +34,8 @@ pub(crate) const PL: Strings = Strings {
     rates_wired: "Wartości dla połączenia przewodowego",
     g_hub_running: "Logitech G HUB jest uruchomiony. OmniGear nadal działa, ale G HUB może \
                     nadpisać te wartości.",
+    steelseries_gg_running: "SteelSeries GG jest uruchomiony. OmniGear nadal działa, ale \
+                             SteelSeries GG może nadpisywać ekran OLED.",
     dismiss: "Zamknij",
     setting_dpi: "czułość",
     setting_dpi_xy: "czułość X/Y",

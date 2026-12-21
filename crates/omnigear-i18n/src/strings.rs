@@ -84,6 +84,10 @@ pub struct Strings {
     /// "Logitech G HUB is running. OmniGear still works, but G HUB may
     /// overwrite these values."
     pub g_hub_running: &'static str,
+    /// Warning shown while SteelSeries GG runs (SteelSeries GG is a product
+    /// name): "SteelSeries GG is running. OmniGear still works, but
+    /// SteelSeries GG may overwrite the OLED display."
+    pub steelseries_gg_running: &'static str,
     /// Button that hides a message about a failure: "Dismiss".
     pub dismiss: &'static str,
     /// A setting, as named in failure messages: "sensitivity".

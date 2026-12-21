@@ -86,9 +86,25 @@ pub const ARRIVAL_WINDOW: Duration = Duration::from_secs(5);
 /// forgotten.
 pub const FORGET_AFTER: Duration = Duration::from_mins(10);
 
-/// Executable names of Logitech G HUB, which may change the same settings;
-/// any one of them running counts as G HUB running.
-pub const G_HUB_PROCESSES: [&str; 2] = ["lghub_agent.exe", "lghub.exe"];
+/// A vendor application that may overwrite OmniGear's settings or OLED output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorApp {
+    /// Logitech G HUB (`0x046D`).
+    LogitechGHub,
+    /// SteelSeries GG (`0x1038`).
+    SteelSeriesGg,
+}
+
+impl VendorApp {
+    /// Returns the USB vendor ID of the devices this application talks to.
+    #[must_use]
+    pub const fn vendor_id(self) -> u16 {
+        match self {
+            Self::LogitechGHub => 0x046D,
+            Self::SteelSeriesGg => 0x1038,
+        }
+    }
+}
 
 /// Size of the diagnostic log past which it is renamed to its old file
 /// and started anew, so both together stay near twice this.
@@ -219,10 +235,11 @@ pub trait Environment {
         note: &mut dyn FnMut(String),
     ) -> Vec<Box<dyn Device + Send>>;
 
-    /// Looks for G HUB. While it runs, returns a handle that is signalled
-    /// once it has exited; the handle stays valid until the next call,
-    /// which drops it.
-    fn watch_g_hub(&mut self) -> Option<WaitHandle>;
+    /// Looks for supported vendor applications in one process snapshot. For
+    /// each running app, returns its [`VendorApp`] and a handle that becomes
+    /// signalled once it exits; the handles stay valid until the next call,
+    /// which drops them.
+    fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)>;
 
     /// Returns a handle that is signalled when a device of a supported
     /// vendor arrived; it stays valid as long as the environment lives.
@@ -253,11 +270,11 @@ pub enum WaitOutcome {
 #[derive(Debug)]
 pub struct SystemEnvironment {
     wake: Arc<Wake>,
-    /// The running G HUB process, held open while it runs.
+    /// The running vendor app processes, held open while they run.
     #[cfg(windows)]
-    g_hub: Option<omnigear_win::ProcessWatch>,
-    /// Signals when a Logitech HID device arrives; `None` if it could not
-    /// be started.
+    vendor_apps: Vec<(VendorApp, omnigear_win::ProcessWatch)>,
+    /// Signals when a HID device of a supported vendor arrives; `None` if it
+    /// could not be started.
     #[cfg(windows)]
     arrivals: Option<omnigear_win::DeviceArrivals>,
 }
@@ -265,17 +282,17 @@ pub struct SystemEnvironment {
 impl SystemEnvironment {
     /// Creates the system environment; its waits also end when `wake` is
     /// set. If arrivals cannot be watched, a device that arrives later is
-    /// only found by another rescan (a retry, the window shown, G HUB
+    /// only found by another rescan (a retry, the window shown, a vendor app
     /// closed).
     #[must_use]
     pub fn new(wake: Arc<Wake>) -> Self {
         Self {
             wake,
             #[cfg(windows)]
-            g_hub: None,
+            vendor_apps: Vec::new(),
             #[cfg(windows)]
             arrivals: match omnigear_win::DeviceArrivals::start(
-                omnigear_devices::LOGITECH_VENDOR_ID,
+                omnigear_devices::SUPPORTED_VENDOR_IDS,
             ) {
                 Ok(arrivals) => Some(arrivals),
                 Err(error) => {
@@ -297,19 +314,36 @@ impl Environment for SystemEnvironment {
     }
 
     #[cfg(windows)]
-    fn watch_g_hub(&mut self) -> Option<WaitHandle> {
-        // The old watch closes first: an exited G HUB is not held open.
-        self.g_hub = None;
-        self.g_hub = omnigear_win::ProcessWatch::find(&G_HUB_PROCESSES);
-        self.g_hub
-            .as_ref()
-            .map(omnigear_win::ProcessWatch::wait_handle)
+    fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)> {
+        // Old watches close first so exited processes are not held open.
+        self.vendor_apps.clear();
+        let groups: [(&[&str], VendorApp); 2] = [
+            (
+                omnigear_devices::LOGITECH_APP_PROCESSES,
+                VendorApp::LogitechGHub,
+            ),
+            (
+                omnigear_devices::STEELSERIES_APP_PROCESSES,
+                VendorApp::SteelSeriesGg,
+            ),
+        ];
+        let process_lists: Vec<&[&str]> = groups.iter().map(|(names, _)| *names).collect();
+        let found = omnigear_win::ProcessWatch::find_groups(&process_lists);
+        for ((_, app), watch) in groups.into_iter().zip(found) {
+            if let Some(watch) = watch {
+                self.vendor_apps.push((app, watch));
+            }
+        }
+        self.vendor_apps
+            .iter()
+            .map(|(app, watch)| (*app, watch.wait_handle()))
+            .collect()
     }
 
-    /// G HUB exists only on Windows.
+    /// Vendor apps are watched only on Windows.
     #[cfg(not(windows))]
-    fn watch_g_hub(&mut self) -> Option<WaitHandle> {
-        None
+    fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)> {
+        Vec::new()
     }
 
     #[cfg(windows)]
@@ -559,12 +593,11 @@ pub struct Worker<E, S> {
     pending: Vec<(DeviceKey, Setting)>,
     /// The device list last sent to the UI; an equal list is not sent again.
     published: Option<Vec<DeviceView>>,
-    /// Signalled once the running G HUB has exited; `None` while it does
-    /// not run (or was not found yet).
-    g_hub_watch: Option<WaitHandle>,
-    /// Whether G HUB is looked for in this turn: it exited, a device
+    /// Signalled once a running vendor app exits.
+    vendor_app_watches: Vec<(VendorApp, WaitHandle)>,
+    /// Whether vendor apps are looked for in this turn: one exited, a device
     /// connected or the window was shown.
-    g_hub_check_due: bool,
+    vendor_app_check_due: bool,
     /// Whether the devices are listed again in this turn: a device
     /// arrived, a link went down right after that, a waiting mouse woke up,
     /// the window was shown with a device not connected, or a failure planned a
@@ -604,8 +637,8 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             slots: Vec::new(),
             pending: Vec::new(),
             published: None,
-            g_hub_watch: None,
-            g_hub_check_due: false,
+            vendor_app_watches: Vec::new(),
+            vendor_app_check_due: false,
             rescan_due: false,
             arrival_seen: false,
             last_arrival: None,
@@ -650,7 +683,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     pub fn start(&mut self, now: Instant) {
         self.now = now;
         self.report(Msg::SearchingDevices);
-        self.check_g_hub(now);
+        self.check_vendor_apps(now);
         self.rescan();
     }
 
@@ -674,19 +707,19 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         }
         self.poll_events();
         // One process snapshot per turn is enough.
-        let g_hub_checked = mem::take(&mut self.g_hub_check_due);
-        if g_hub_checked {
-            self.check_g_hub(now);
+        let vendor_apps_checked = mem::take(&mut self.vendor_app_check_due);
+        if vendor_apps_checked {
+            self.check_vendor_apps(now);
         }
         self.forget_lost(now);
         if self.retries.due.is_some_and(|due| now >= due) {
             self.rescan_due = true;
         }
         if self.rescan_due {
-            if !g_hub_checked {
-                self.check_g_hub(now);
+            if !vendor_apps_checked {
+                self.check_vendor_apps(now);
             }
-            // A G HUB that stopped has just rescanned, which cleared the flag.
+            // A vendor app that stopped may have just rescanned, clearing the flag.
             if self.rescan_due {
                 self.rescan();
             }
@@ -708,10 +741,11 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             handles.push(arrival);
             handles.len() - 1
         });
-        let g_hub_index = self.g_hub_watch.map(|watch| {
+        let vendor_app_start = handles.len();
+        for &(_, watch) in &self.vendor_app_watches {
             handles.push(watch);
-            handles.len() - 1
-        });
+        }
+        let vendor_app_end = handles.len();
         let timeout = if self.events_waiting {
             Some(Duration::ZERO)
         } else {
@@ -719,14 +753,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 .map(|due| due.saturating_duration_since(now))
         };
         // Whatever else woke the worker, the next turn takes the commands
-        // and collects the reports of every open device. An exited G HUB
+        // and collects the reports of every open device. An exited vendor app
         // stays signalled, so it is looked for again before the next wait.
         let outcome = self.environment.wait(&handles, timeout);
         if arrival_index.is_some_and(|index| outcome == WaitOutcome::Handle(index)) {
             self.arrival_seen = true;
         }
-        if g_hub_index.is_some_and(|index| outcome == WaitOutcome::Handle(index)) {
-            self.g_hub_check_due = true;
+        if let WaitOutcome::Handle(index) = outcome
+            && (vendor_app_start..vendor_app_end).contains(&index)
+        {
+            self.vendor_app_check_due = true;
         }
         self.take_commands(commands)
     }
@@ -760,11 +796,15 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         let (key, setting) = match command {
             Command::Apply(key, setting) => (key, setting),
             Command::WindowShown => {
-                self.g_hub_check_due = true;
+                self.vendor_app_check_due = true;
                 // Someone looks at the list: a device that is not connected
                 // is looked for again, also one that has a handle (asleep,
-                // or awake after its retries ran out).
-                if self.slots.is_empty() || self.slots.iter().any(|slot| !slot.connected) {
+                // or awake after its retries ran out), or when the last scan
+                // failed while another device is connected.
+                if self.slots.is_empty()
+                    || self.slots.iter().any(|slot| !slot.connected)
+                    || self.retries.failed
+                {
                     self.retries.refill();
                     self.rescan_due = true;
                 }
@@ -898,8 +938,8 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         match event {
             Ok(None) => return false,
             Ok(Some(DeviceEvent::Connected)) => {
-                // G HUB may have been started while the mouse slept.
-                self.g_hub_check_due = true;
+                // A vendor app may have been started while the mouse slept.
+                self.vendor_app_check_due = true;
                 let refilled = self.retries.refill_for_connect(self.now);
                 let slot = &mut self.slots[index];
                 if slot
@@ -966,22 +1006,37 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         }
     }
 
-    /// Looks for G HUB and watches it while it runs; when it stops, the
-    /// devices are opened again, which switches them back to host mode and
-    /// re-applies.
-    fn check_g_hub(&mut self, now: Instant) {
-        let was_running = self.g_hub_watch.is_some();
-        self.g_hub_watch = self.environment.watch_g_hub();
-        let running = self.g_hub_watch.is_some();
+    /// Looks for supported vendor apps and watches them while they run; when
+    /// Logitech G HUB stops, Logitech devices are opened again to re-enter
+    /// host mode and re-apply settings.
+    fn check_vendor_apps(&mut self, now: Instant) {
+        let was_running: Vec<VendorApp> = self
+            .vendor_app_watches
+            .iter()
+            .map(|&(app, _)| app)
+            .collect();
+        self.vendor_app_watches = self.environment.watch_vendor_apps();
+        let running: Vec<VendorApp> = self
+            .vendor_app_watches
+            .iter()
+            .map(|&(app, _)| app)
+            .collect();
         if running == was_running {
             return;
         }
-        self.log.note(|| format!("G HUB running: {running}"));
-        self.report(Msg::GHubRunning(running));
-        if !running {
+        self.log
+            .note(|| format!("vendor apps running: {running:?}"));
+        self.report(Msg::VendorAppsRunning(running.clone()));
+        let g_hub_stopped = was_running.contains(&VendorApp::LogitechGHub)
+            && !running.contains(&VendorApp::LogitechGHub);
+        if g_hub_stopped {
             // G HUB left the mouse in onboard mode in a test; connecting
             // switches it back.
+            let logitech_vid = VendorApp::LogitechGHub.vendor_id();
             for slot in &mut self.slots {
+                if slot.info.vendor_id != logitech_vid {
+                    continue;
+                }
                 // Forgetting counts from the handle drop, not from an
                 // earlier sleep; a slot without a handle keeps its time.
                 if slot.device.take().is_some() {
@@ -1716,7 +1771,7 @@ mod tests {
     struct FakeEnvironment {
         /// One list per `discover` call; empty after them.
         found: Found,
-        /// Whether G HUB runs; `watch_g_hub` then returns [`G_HUB_HANDLE`].
+        /// Whether G HUB runs; `watch_vendor_apps` then returns [`G_HUB_HANDLE`].
         g_hub: Arc<AtomicBool>,
         /// How often G HUB was looked for.
         g_hub_checks: Arc<AtomicUsize>,
@@ -1766,9 +1821,13 @@ mod tests {
                 .collect()
         }
 
-        fn watch_g_hub(&mut self) -> Option<WaitHandle> {
+        fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)> {
             self.g_hub_checks.fetch_add(1, Ordering::SeqCst);
-            self.g_hub.load(Ordering::SeqCst).then_some(G_HUB_HANDLE)
+            self.g_hub
+                .load(Ordering::SeqCst)
+                .then_some((VendorApp::LogitechGHub, G_HUB_HANDLE))
+                .into_iter()
+                .collect()
         }
 
         fn arrival_handle(&mut self) -> Option<WaitHandle> {
@@ -1939,15 +1998,20 @@ mod tests {
         }
 
         fn last_view(&self) -> Option<DeviceView> {
+            self.last_views().into_iter().next()
+        }
+
+        fn last_views(&self) -> Vec<DeviceView> {
             self.messages
                 .lock()
                 .unwrap()
                 .iter()
                 .rev()
                 .find_map(|msg| match msg {
-                    Msg::DevicesChanged(views) => views.first().cloned(),
+                    Msg::DevicesChanged(views) => Some(views.clone()),
                     _ => None,
                 })
+                .unwrap_or_default()
         }
     }
 
@@ -2599,7 +2663,11 @@ mod tests {
         first_script.lock().unwrap().handles = vec![WaitHandle(7)];
         harness.will_find(vec![first]);
         harness.worker.start(harness.start);
-        assert!(harness.take_messages().contains(&Msg::GHubRunning(true)));
+        assert!(
+            harness
+                .take_messages()
+                .contains(&Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]))
+        );
         let (second, second_script) =
             ScriptedDevice::boxed(Connection::Wireless, &factory_values());
         harness.will_find(vec![second]);
@@ -2616,7 +2684,11 @@ mod tests {
                 timeout: None,
             }
         );
-        assert!(harness.take_messages().contains(&Msg::GHubRunning(false)));
+        assert!(
+            harness
+                .take_messages()
+                .contains(&Msg::VendorAppsRunning(Vec::new()))
+        );
         assert_eq!(
             sorted(applied(&second_script)),
             sorted(saved_settings(Connection::Wireless))
@@ -2648,7 +2720,11 @@ mod tests {
         harness.commands.send(Command::WindowShown).unwrap();
         harness.turn_at(Duration::from_millis(20));
         assert_eq!(harness.g_hub_checks(), 2, "when the window is shown");
-        assert!(harness.take_messages().contains(&Msg::GHubRunning(true)));
+        assert!(
+            harness
+                .take_messages()
+                .contains(&Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]))
+        );
 
         script
             .lock()
@@ -4124,5 +4200,36 @@ mod tests {
 
         assert_eq!(harness.g_hub_checks(), 2);
         assert_eq!(harness.scans.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn window_shown_rescans_after_failed_scan_even_when_another_device_is_connected() {
+        let dir = TempDir::new("window-shown-failed-with-connected");
+        let mut harness = Harness::new(&dir.file(), saved_store());
+        let (keyboard, _keyboard_script) =
+            ScriptedDevice::boxed_with_id(0x1610, Connection::Wired, &factory_values());
+        // Keyboard is connected at start, but probing a second device fails.
+        harness.worker.environment.timeouts = vec!["cannot open 046d:c547: timeout".to_owned()];
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        // Exhaust all retries while the probe keeps failing.
+        let mut elapsed = Duration::ZERO;
+        for delay in RETRY_DELAYS {
+            elapsed += delay;
+            harness.turn_at(elapsed);
+        }
+        assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
+        let scans_before = harness.scans.load(Ordering::SeqCst);
+
+        // Showing the window retries the failed scan and finds the mouse.
+        harness.worker.environment.timeouts.clear();
+        let (mouse, _mouse_script) = ScriptedDevice::boxed(Connection::Wireless, &factory_values());
+        harness.will_find(vec![mouse]);
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(elapsed + Duration::from_secs(1));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), scans_before + 1);
+        assert_eq!(harness.last_views().len(), 2);
     }
 }

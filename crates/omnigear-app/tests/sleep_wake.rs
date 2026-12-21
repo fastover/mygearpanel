@@ -104,8 +104,8 @@ impl Environment for OneMouse {
         self.0.take().into_iter().collect()
     }
 
-    fn watch_g_hub(&mut self) -> Option<WaitHandle> {
-        None
+    fn watch_vendor_apps(&mut self) -> Vec<(omnigear_app::devices::VendorApp, WaitHandle)> {
+        Vec::new()
     }
 
     // The reports are queued before each turn; nothing to wait for.
