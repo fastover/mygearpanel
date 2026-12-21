@@ -67,8 +67,9 @@ const ERROR_2_0: u8 = 0xFF;
 const ERROR_1_0: u8 = 0x8F;
 /// HID++ 1.0 error code "unknown device": the slot is empty or the mouse sleeps.
 const ERROR_1_0_UNKNOWN_DEVICE: u8 = 0x08;
-/// Name of the HID++ 2.0 error code 0x08 in error messages.
-const BUSY: &str = "BUSY";
+/// Name of the HID++ 1.0 error code 0x01 in error messages: the answer of a
+/// device that does not speak HID++ 2.0.
+pub(crate) const INVALID_SUB_ID: &str = "INVALID_SUB_ID";
 
 /// Builds the report for a request.
 ///
@@ -166,15 +167,6 @@ pub fn decode_response(report: &[u8]) -> Result<Response> {
         function: report[3] >> 4,
         params,
     })
-}
-
-/// Tells whether `error` is a "busy" reply [`decode_response`] parsed: the
-/// device is there and may answer the same request later.
-///
-/// Core's [`Error`] has no kind of its own for it, because only discovery
-/// tells it from the other error replies.
-pub(crate) fn is_busy(error: &Error) -> bool {
-    matches!(error, Error::Protocol { message } if message.contains(&format!("failed: {BUSY}")))
 }
 
 /// Tells whether a report answers a request.
@@ -844,7 +836,7 @@ fn error_name_2_0(code: u8) -> &'static str {
         0x05 => "LOGITECH_INTERNAL",
         0x06 => "INVALID_FEATURE_INDEX",
         0x07 => "INVALID_FUNCTION",
-        0x08 => BUSY,
+        0x08 => "BUSY",
         0x09 => "UNSUPPORTED",
         _ => "UNKNOWN_CODE",
     }
@@ -852,7 +844,7 @@ fn error_name_2_0(code: u8) -> &'static str {
 
 fn error_name_1_0(code: u8) -> &'static str {
     match code {
-        0x01 => "INVALID_SUB_ID",
+        0x01 => INVALID_SUB_ID,
         ERROR_1_0_UNKNOWN_DEVICE => "UNKNOWN_DEVICE",
         _ => "UNKNOWN_CODE",
     }

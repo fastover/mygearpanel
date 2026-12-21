@@ -77,10 +77,42 @@ const GET_DPI_800: [u8; 14] = [
     0x11, 0x01, 0x09, 0x5a, 0x00, 0x03, 0x20, 0x03, 0x20, 0x03, 0x20, 0x03, 0x20, 0x02,
 ];
 
+/// The software ID the recorded replies and the expected requests use.
+const RECORDED_ID: u8 = 0x0a;
+
+// Returns where a report holds its software ID: the low half of byte 3, or
+// of byte 4 in an error report. Receiver register reports have none.
+fn software_id_at(report: &[u8]) -> Option<usize> {
+    match report[2] {
+        0x8f | 0xff => Some(4),
+        0x80.. => None,
+        _ => Some(3),
+    }
+}
+
+// Returns `report` with the software ID `from` replaced by `to`.
+fn with_software_id(report: &[u8], from: u8, to: u8) -> Vec<u8> {
+    let mut report = report.to_vec();
+    if let Some(at) = software_id_at(&report)
+        && report[at] & 0x0f == from
+    {
+        report[at] = report[at] & 0xf0 | to;
+    }
+    report
+}
+
+// Returns the software ID of a request, if it has one.
+fn software_id(request: &[u8]) -> Option<u8> {
+    software_id_at(request).map(|at| request[at] & 0x0f)
+}
+
 /// What the scripted transport was sent and what it still has to answer.
 #[derive(Default)]
 struct Script {
+    /// The requests, with their software ID replaced by [`RECORDED_ID`].
     written: Vec<Vec<u8>>,
+    /// The software ID of the last request, which the replies echo.
+    last_id: Option<u8>,
     replies: VecDeque<Vec<u8>>,
 }
 
@@ -111,17 +143,24 @@ impl ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn write(&mut self, report: &[u8]) -> Result<()> {
-        self.0.borrow_mut().written.push(report.to_vec());
+        let mut script = self.0.borrow_mut();
+        let id = software_id(report);
+        // The others belong to other programs (logitech.md, "Software ID").
+        assert!(
+            id.is_none_or(|id| matches!(id, 0x0a | 0x0b | 1..=7)),
+            "software ID of {report:02x?}"
+        );
+        let recorded = with_software_id(report, id.unwrap_or(RECORDED_ID), RECORDED_ID);
+        script.written.push(recorded);
+        script.last_id = id.or(script.last_id);
         Ok(())
     }
 
     fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize> {
-        let report = self
-            .0
-            .borrow_mut()
-            .replies
-            .pop_front()
-            .ok_or(Error::Timeout)?;
+        let mut script = self.0.borrow_mut();
+        let report = script.replies.pop_front().ok_or(Error::Timeout)?;
+        let id = script.last_id.unwrap_or(RECORDED_ID);
+        let report = with_software_id(&report, RECORDED_ID, id);
         buf[..report.len()].copy_from_slice(&report);
         Ok(report.len())
     }
@@ -148,8 +187,8 @@ impl ChattyTransport {
 }
 
 impl Transport for ChattyTransport {
-    fn write(&mut self, _report: &[u8]) -> Result<()> {
-        Ok(())
+    fn write(&mut self, report: &[u8]) -> Result<()> {
+        self.script.write(report)
     }
 
     fn read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize> {
@@ -1278,6 +1317,8 @@ impl Transport for WakingReceiver {
             [_, 0xff, ..] => PAIRING_EMPTY.to_vec(),
             _ => SLOT_ASLEEP.to_vec(),
         };
+        let id = software_id(report).unwrap_or(RECORDED_ID);
+        let reply = with_software_id(&reply, RECORDED_ID, id);
         queues[self.handle].push_back(reply);
         if report[1] == RECEIVER_SLOT {
             for queue in queues.iter_mut() {
@@ -1426,6 +1467,117 @@ fn find_mice_noting_names_a_busy_mouse_but_no_missing_feature() {
         ]
     );
     assert_eq!(keyboard_notes, Vec::<String>::new());
+}
+
+#[test]
+fn find_mice_noting_names_a_connect_that_failed_with_a_protocol_error() {
+    let transport = ScriptedTransport::default();
+    transport.push_short(&RECEIVER_PING_ERROR);
+    transport.push(&PAIRING_SLOT_1);
+    // Built here: getOnboardMode answered with 0, which is no mode.
+    push_connect(&transport, RECEIVER_SLOT, 0x00, &[], &RATE_LIST_RECEIVER);
+
+    let (mice, notes) = find_with_notes(RECEIVER_PID, opener(&transport));
+
+    assert!(mice.is_empty());
+    assert_eq!(
+        notes[0],
+        "probe of C54D: connect of slot 1 failed: protocol error: unknown onboard mode 0"
+    );
+}
+
+#[test]
+fn find_mice_noting_does_not_name_a_paired_device_without_hidpp_2_0() {
+    let transport = ScriptedTransport::default();
+    transport.push_short(&RECEIVER_PING_ERROR);
+    transport.push(&PAIRING_SLOT_1);
+    // Built here: HID++ 1.0 error 0x01 (invalid sub-ID) to the first
+    // getFeature (logitech.md, "Errors").
+    transport.push_short(&[0x10, 0x01, 0x8f, 0x00, 0x0a, 0x01, 0x00]);
+    push_empty_slots(&transport, 2);
+
+    let (mice, notes) = find_with_notes(RECEIVER_PID, opener(&transport));
+
+    assert!(mice.is_empty());
+    assert_eq!(notes, Vec::<String>::new());
+}
+
+/// A mouse that rested: its answer to the first request comes only after
+/// the driver gave up on it, before the answer to the next request.
+#[derive(Debug, Clone, Default)]
+struct RestedMouse(Rc<RefCell<RestedState>>);
+
+#[derive(Debug, Default)]
+struct RestedState {
+    late: Option<Vec<u8>>,
+    awake: bool,
+    replies: VecDeque<Vec<u8>>,
+}
+
+impl RestedMouse {
+    // Returns the recorded reply to `request`, with the request's header.
+    fn reply_to(request: &[u8]) -> Vec<u8> {
+        let recorded = match (request[2], request[3] >> 4, request[4], request[5]) {
+            (0x00, _, 0x22, 0x02) => long(&FEATURE_DPI),
+            (0x00, _, 0x80, 0x61) => long(&FEATURE_RATE),
+            (0x00, _, 0x10, 0x04) => long(&FEATURE_BATTERY),
+            (0x00, _, 0x81, 0x00) => long(&FEATURE_ONBOARD),
+            (0x00, _, 0x1d, 0x4b) => long(&FEATURE_WIRELESS_STATUS),
+            (0x0d, 2, ..) => long(&ONBOARD_MODE_HOST),
+            (0x09, 1, ..) => long(&SENSOR_CAPABILITIES),
+            (0x09, 2, ..) => long(&DPI_LIST_PAGES[usize::from(request[6])]),
+            (0x0c, 1, ..) => long(&RATE_LIST_RECEIVER),
+            // Built here: any other feature answers with zeros.
+            _ => long(&request[..4]),
+        };
+        let mut reply = recorded;
+        reply[..4].copy_from_slice(&request[..4]);
+        reply
+    }
+}
+
+impl Transport for RestedMouse {
+    fn write(&mut self, report: &[u8]) -> Result<()> {
+        let mut state = self.0.borrow_mut();
+        let reply = Self::reply_to(report);
+        if state.awake {
+            let late = state.late.take();
+            state.replies.extend(late);
+            state.replies.push_back(reply);
+        } else {
+            state.awake = true;
+            state.late = Some(reply);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize> {
+        let mut state = self.0.borrow_mut();
+        let report = state.replies.pop_front().ok_or(Error::Timeout)?;
+        buf[..report.len()].copy_from_slice(&report);
+        Ok(report.len())
+    }
+}
+
+#[test]
+fn a_late_reply_is_not_taken_for_the_reply_to_the_same_request_sent_again() {
+    let transport = RestedMouse::default();
+    let connect = || {
+        LogitechMouse::connect(
+            transport.clone(),
+            RECEIVER_SLOT,
+            &MODELS[0],
+            Connection::Wireless,
+        )
+    };
+
+    let first = connect();
+    let second = connect();
+
+    assert!(matches!(first, Err(Error::Timeout)), "{first:?}");
+    let mut mouse = second.unwrap();
+    let (mut awake, _) = connect_receiver().unwrap();
+    assert_eq!(mouse.capabilities().unwrap(), awake.capabilities().unwrap());
 }
 
 #[test]

@@ -21,11 +21,18 @@ use omnigear_logitech::{LogitechMouse, MODELS};
 const SLOT: u8 = 0x01;
 const KEY: DeviceKey = DeviceKey::new(0x046D, 0x40A9);
 
+/// The software ID (low half of byte 3) of the recorded replies and of the
+/// expected requests.
+const RECORDED_ID: u8 = 0x0a;
+
 /// Reports to read and requests written, shared with the test.
 #[derive(Default)]
 struct Script {
     replies: VecDeque<Vec<u8>>,
+    /// The requests, with their software ID replaced by [`RECORDED_ID`].
     written: Vec<Vec<u8>>,
+    /// The software ID of the last request, which the replies echo.
+    last_id: u8,
 }
 
 /// A transport that answers from a shared [`Script`].
@@ -64,22 +71,21 @@ impl ScriptedTransport {
 
 impl Transport for ScriptedTransport {
     fn write(&mut self, report: &[u8]) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .written
-            .push(report.to_vec());
+        let mut script = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        script.last_id = report[3] & 0x0f;
+        let mut recorded = report.to_vec();
+        recorded[3] = report[3] & 0xf0 | RECORDED_ID;
+        script.written.push(recorded);
         Ok(())
     }
 
     fn read(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize> {
-        let report = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replies
-            .pop_front()
-            .ok_or(Error::Timeout)?;
+        let mut script = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut report = script.replies.pop_front().ok_or(Error::Timeout)?;
+        // Events carry software ID 0 and stay as they are.
+        if report[3] & 0x0f == RECORDED_ID {
+            report[3] = report[3] & 0xf0 | script.last_id;
+        }
         let len = report.len().min(buf.len());
         buf[..len].copy_from_slice(&report[..len]);
         Ok(len)
