@@ -104,9 +104,13 @@ know nothing about devices, and the drivers know nothing about windows. Only
     that needs the `supportedOS` entry in `omnigear-app.manifest`. The widgets
     are placed left of the notification area and of other programs' items there
     (the widgets keep off the left 65 % of the taskbar width, reserved for the
-    task buttons), with a native hover tooltip (`tooltip.rs`), measured again
-    every 1 s while there are widgets and the taskbar is in sight, and
-    re-created on `TaskbarCreated`. A click opens the device's page, or hides
+    task buttons), with a native hover tooltip (`tooltip.rs`), and re-created
+    on `TaskbarCreated`. While there are widgets, `taskbar_watch.rs` listens
+    for two Windows events: the taskbar's thread reports a change, or another
+    app comes to the front. The widgets are then placed again, at once and
+    once more a second later, when the taskbar has settled; they stay where
+    they are while nothing covers them. A new item of another program is
+    noticed at the next such event. A click opens the device's page, or hides
     the window when it is in front with that page open. `tray.rs` owns the
     fallback icon (hidden while every widget fits), its Open/Exit menu and the
     notifications (a click on one acts as a click on the icon); `paint.rs`

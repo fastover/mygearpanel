@@ -67,6 +67,8 @@ mod screenshot;
 #[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]
+mod taskbar_watch;
+#[cfg(windows)]
 mod text;
 #[cfg(windows)]
 mod tooltip;
