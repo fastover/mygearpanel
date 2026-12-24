@@ -78,14 +78,16 @@ pub trait Device {
     /// Returns a transport/protocol error if talking to the device fails.
     fn capabilities(&mut self) -> Result<Capabilities>;
 
-    /// Reads the current value of one setting from the device.
+    /// Reads the current value of one setting from the device, or `None` if
+    /// the device supports changing this setting but cannot report its current
+    /// value back (write-only hardware).
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnsupportedSetting`](crate::Error::UnsupportedSetting)
     /// if the device does not have this setting, or a transport/protocol error
     /// if talking to the device fails.
-    fn read(&mut self, kind: SettingKind) -> Result<Setting>;
+    fn read(&mut self, kind: SettingKind) -> Result<Option<Setting>>;
 
     /// Reads the battery, or `None` if the device has none.
     ///

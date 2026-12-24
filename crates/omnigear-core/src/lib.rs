@@ -3,8 +3,9 @@
 //! This crate knows nothing about specific vendors or the operating system.
 //! It defines the shared vocabulary every other crate speaks:
 //!
-//! - [`Setting`] and its validated value types ([`Dpi`], [`PollingRate`], [`LiftOff`]):
-//!   *what* can be changed on a device,
+//! - [`Setting`] and its validated value types ([`Dpi`], [`PollingRate`],
+//!   [`LiftOff`], [`Lighting`], [`RgbColor`], [`Brightness`]): *what* can be
+//!   changed on a device,
 //! - [`Device`]: a driver for one physical device,
 //! - [`Transport`]: the only way a driver may send and receive bytes,
 //! - [`Error`] and [`Result`]: the error type used across the project.
@@ -29,10 +30,14 @@ mod setting;
 mod transport;
 
 pub use battery::Battery;
-pub use capabilities::{Capabilities, DpiRange, DpiSegment, OledSpec};
+pub use capabilities::{
+    BrightnessControl, Capabilities, DpiRange, DpiSegment, LightingCapabilities, OledSpec,
+};
 pub use device::{Connection, Device, DeviceEvent, DeviceInfo, DeviceKind};
 pub use error::{Error, Result};
-pub use setting::{Dpi, LiftOff, PollingRate, Setting, SettingKind};
+pub use setting::{
+    Brightness, Dpi, LiftOff, Lighting, PollingRate, RgbColor, Setting, SettingKind,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use transport::MockTransport;
 pub use transport::{Transport, WaitHandle};

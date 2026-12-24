@@ -92,6 +92,7 @@ pub fn sample_mouse() -> DeviceView {
             dpi_xy: true,
             battery: true,
             oled: None,
+            lighting: None,
         },
         supported: vec![
             SettingKind::Dpi,
@@ -182,6 +183,7 @@ fn other_device(
             dpi_xy: false,
             battery,
             oled: None,
+            lighting: None,
         },
         supported: Vec::new(),
         settings: Vec::new(),

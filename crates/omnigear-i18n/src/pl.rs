@@ -41,6 +41,8 @@ pub(crate) const PL: Strings = Strings {
     setting_dpi_xy: "czułość X/Y",
     setting_polling_rate: "częstotliwość raportowania",
     setting_lift_off: "odległość od powierzchni (LOD)",
+    setting_lighting: "podświetlenie",
+    setting_brightness: "jasność",
     setting_all: "wszystkie ustawienia",
     failure_apply,
     failure_restore,

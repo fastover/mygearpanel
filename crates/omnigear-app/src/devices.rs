@@ -46,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use omnigear_core::{
-    Battery, Capabilities, Connection, Device, DeviceEvent, DeviceInfo, Error, Setting,
+    Battery, Capabilities, Connection, Device, DeviceEvent, DeviceInfo, Error, Lighting, Setting,
     SettingKind, WaitHandle,
 };
 use omnigear_ui::Proxy;
@@ -1100,7 +1100,10 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         let mirrored = match setting {
             Setting::Dpi(dpi) => Some(Setting::DpiXy { x: dpi, y: dpi }),
             Setting::DpiXy { x, .. } => Some(Setting::Dpi(x)),
-            Setting::PollingRate(_) | Setting::LiftOff(_) => None,
+            Setting::PollingRate(_)
+            | Setting::LiftOff(_)
+            | Setting::Lighting(_)
+            | Setting::Brightness(_) => None,
         }
         .filter(|other| slot.supported.contains(&other.kind()));
         for setting in std::iter::once(setting).chain(mirrored) {
@@ -1484,8 +1487,10 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     (
                         FailedAction::Read,
                         result.map(|setting| {
-                            self.store.set(key, setting, scope);
-                            changed = true;
+                            if let Some(setting) = setting {
+                                self.store.set(key, setting, scope);
+                                changed = true;
+                            }
                         }),
                     )
                 }
@@ -1526,7 +1531,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     }
 
     /// Reads the current value of `kind` from an open device.
-    fn read(&mut self, index: usize, kind: SettingKind) -> omnigear_core::Result<Setting> {
+    fn read(&mut self, index: usize, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
         let device = self.slots[index]
             .device
             .as_mut()
@@ -1981,7 +1986,11 @@ fn outcome(result: &omnigear_core::Result<()>) -> String {
 const fn scope(kind: SettingKind, connection: Connection) -> Option<Connection> {
     match kind {
         SettingKind::PollingRate => Some(connection),
-        SettingKind::Dpi | SettingKind::DpiXy | SettingKind::LiftOff => None,
+        SettingKind::Dpi
+        | SettingKind::DpiXy
+        | SettingKind::LiftOff
+        | SettingKind::Lighting
+        | SettingKind::Brightness => None,
     }
 }
 
@@ -2009,6 +2018,31 @@ fn check(
             });
         }
         Setting::LiftOff(_) => return Ok(()),
+        Setting::Lighting(lighting) => {
+            let Some(caps) = capabilities.lighting else {
+                return Err(Error::UnsupportedSetting(kind));
+            };
+            let allowed = match lighting {
+                Lighting::Onboard => caps.onboard,
+                Lighting::Static(_) => caps.static_color,
+            };
+            if allowed {
+                return Ok(());
+            }
+            return Err(Error::InvalidValue {
+                setting: kind,
+                reason: format!("{lighting} is not supported by this device"),
+            });
+        }
+        Setting::Brightness(_) => {
+            if capabilities
+                .lighting
+                .is_some_and(|caps| caps.brightness.is_supported())
+            {
+                return Ok(());
+            }
+            return Err(Error::UnsupportedSetting(kind));
+        }
     };
     let Some(range) = &capabilities.dpi else {
         return Err(Error::UnsupportedSetting(kind));
@@ -2189,6 +2223,7 @@ mod tests {
                     dpi_xy: false,
                     battery: false,
                     oled: None,
+                    lighting: None,
                 });
             }
             Ok(Capabilities {
@@ -2216,16 +2251,18 @@ mod tests {
                 dpi_xy: true,
                 battery: true,
                 oled: None,
+                lighting: None,
             })
         }
 
-        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
             let script = self.script.lock().unwrap();
             script
                 .values
                 .iter()
                 .find(|value| value.kind() == kind)
                 .copied()
+                .map(Some)
                 .ok_or(Error::UnsupportedSetting(kind))
         }
 
@@ -2356,10 +2393,11 @@ mod tests {
                     width: 128,
                     height: 40,
                 }),
+                lighting: None,
             })
         }
 
-        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
             Err(Error::UnsupportedSetting(kind))
         }
 
@@ -5536,5 +5574,120 @@ mod tests {
 
         assert_eq!(oled.clears(), 1);
         assert_eq!(wait_timeouts(&harness).last().copied(), Some(None));
+    }
+
+    /// A write-only keyboard whose `read()` returns `Ok(None)` for lighting and brightness.
+    struct WriteOnlyLightingKeyboard {
+        info: DeviceInfo,
+        applied: Arc<Mutex<Vec<Setting>>>,
+    }
+
+    impl WriteOnlyLightingKeyboard {
+        fn boxed() -> (Box<dyn Device + Send>, Arc<Mutex<Vec<Setting>>>) {
+            let applied = Arc::new(Mutex::new(Vec::new()));
+            let device = Self {
+                info: DeviceInfo {
+                    vendor_id: 0x1038,
+                    product_id: 0x1610,
+                    name: "Apex Pro".to_owned(),
+                    kind: DeviceKind::Keyboard,
+                },
+                applied: Arc::clone(&applied),
+            };
+            (Box::new(device), applied)
+        }
+    }
+
+    impl Device for WriteOnlyLightingKeyboard {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn supported_settings(&self) -> &[SettingKind] {
+            &[SettingKind::Brightness, SettingKind::Lighting]
+        }
+
+        fn apply(&mut self, setting: Setting) -> omnigear_core::Result<()> {
+            self.applied.lock().unwrap().push(setting);
+            Ok(())
+        }
+
+        fn connection(&self) -> Connection {
+            Connection::Wired
+        }
+
+        fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
+            Ok(Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: None,
+                lighting: Some(omnigear_core::LightingCapabilities {
+                    static_color: true,
+                    onboard: true,
+                    brightness: omnigear_core::BrightnessControl::StaticColorOnly,
+                }),
+            })
+        }
+
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
+            match kind {
+                SettingKind::Lighting | SettingKind::Brightness => Ok(None),
+                other => Err(Error::UnsupportedSetting(other)),
+            }
+        }
+
+        fn battery(&mut self) -> omnigear_core::Result<Option<Battery>> {
+            Ok(None)
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> omnigear_core::Result<Option<DeviceEvent>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn write_only_setting_read_none_leaves_device_and_store_untouched() {
+        let dir = TempDir::new("write-only-lighting");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let (keyboard, applied) = WriteOnlyLightingKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+
+        harness.worker.start(harness.start);
+
+        assert!(applied.lock().unwrap().is_empty());
+        assert!(harness.worker.save_due.is_none());
+        assert!(
+            !harness
+                .messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| matches!(msg, Msg::ApplyFailed(_)))
+        );
+        harness.worker.finish();
+        assert_eq!(SettingsStore::load(&dir.file()), SettingsStore::default());
+        assert_eq!(harness.last_views()[0].settings, Vec::new());
+    }
+
+    #[test]
+    fn write_only_lighting_is_saved_and_restored_in_supported_order() {
+        let dir = TempDir::new("write-only-restore");
+        let mut store = SettingsStore::default();
+        let brightness = Setting::Brightness(omnigear_core::Brightness::new(50).unwrap());
+        let lighting = Setting::Lighting(Lighting::Static(omnigear_core::RgbColor::new(
+            0x00, 0xCC, 0xFF,
+        )));
+        store.set(OLED_KEY, lighting, None);
+        store.set(OLED_KEY, brightness, None);
+        let mut harness = Harness::new(&dir.file(), store);
+        let (keyboard, applied) = WriteOnlyLightingKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+
+        harness.worker.start(harness.start);
+
+        assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
     }
 }

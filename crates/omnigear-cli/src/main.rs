@@ -271,7 +271,12 @@ fn get(query: Query, devices: &mut Devices) -> Result<String, CliError> {
         }
         Query::Setting(kind) => {
             let device = device_for_setting(devices, kind)?;
-            Ok(format_setting(device.read(kind)?))
+            match device.read(kind)? {
+                Some(setting) => Ok(format_setting(setting)),
+                None => Err(CliError::Failed(format!(
+                    "this device cannot report its {kind}"
+                ))),
+            }
         }
     }
 }
@@ -312,6 +317,8 @@ fn format_setting(setting: Setting) -> String {
         Setting::DpiXy { x, y } => format!("X {x}, Y {y}"),
         Setting::PollingRate(rate) => rate.to_string(),
         Setting::LiftOff(lift_off) => lift_off.to_string(),
+        Setting::Lighting(lighting) => lighting.to_string(),
+        Setting::Brightness(brightness) => brightness.to_string(),
     }
 }
 
@@ -385,9 +392,9 @@ mod tests {
             Err(omnigear_core::Error::Disconnected)
         }
 
-        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
             match kind {
-                SettingKind::Dpi => Ok(Setting::Dpi(self.dpi)),
+                SettingKind::Dpi => Ok(Some(Setting::Dpi(self.dpi))),
                 other => Err(omnigear_core::Error::UnsupportedSetting(other)),
             }
         }
@@ -440,7 +447,7 @@ mod tests {
             Err(omnigear_core::Error::Disconnected)
         }
 
-        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
             Err(omnigear_core::Error::UnsupportedSetting(kind))
         }
 

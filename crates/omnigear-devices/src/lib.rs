@@ -180,7 +180,7 @@ mod tests {
             Err(omnigear_core::Error::Disconnected)
         }
 
-        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
             Err(omnigear_core::Error::UnsupportedSetting(kind))
         }
 

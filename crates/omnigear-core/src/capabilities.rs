@@ -277,6 +277,43 @@ impl OledSpec {
     }
 }
 
+/// How a device adjusts lighting brightness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrightnessControl {
+    /// Brightness cannot be adjusted.
+    None,
+    /// Brightness scales static RGB colors in software and cannot be changed
+    /// without also setting a color.
+    StaticColorOnly,
+    /// Brightness is an independent hardware setting.
+    Independent,
+}
+
+impl BrightnessControl {
+    /// Returns whether lighting brightness can be adjusted at all.
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns whether brightness can be changed on its own without a color.
+    #[must_use]
+    pub const fn is_independent(self) -> bool {
+        matches!(self, Self::Independent)
+    }
+}
+
+/// Lighting controls a device supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LightingCapabilities {
+    /// Whether the device can show a single static RGB color.
+    pub static_color: bool,
+    /// Whether the device can return to its own onboard lighting profile.
+    pub onboard: bool,
+    /// How lighting brightness is adjusted, if at all.
+    pub brightness: BrightnessControl,
+}
+
 /// The settings a device supports and the limits of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
@@ -292,6 +329,8 @@ pub struct Capabilities {
     pub battery: bool,
     /// Monochrome OLED display dimensions, or `None` if the device has none.
     pub oled: Option<OledSpec>,
+    /// Lighting controls, or `None` if the device has no lighting control.
+    pub lighting: Option<LightingCapabilities>,
 }
 
 #[cfg(test)]

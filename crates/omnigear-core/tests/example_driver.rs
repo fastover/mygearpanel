@@ -67,9 +67,11 @@ impl<T: Transport> Device for ExampleMouse<T> {
             Setting::Dpi(dpi) => self.set_dpi(dpi),
             // Listing every variant (no `_`) makes the compiler point here
             // when a new setting is added.
-            other @ (Setting::DpiXy { .. } | Setting::PollingRate(_) | Setting::LiftOff(_)) => {
-                Err(Error::UnsupportedSetting(other.kind()))
-            }
+            other @ (Setting::DpiXy { .. }
+            | Setting::PollingRate(_)
+            | Setting::LiftOff(_)
+            | Setting::Lighting(_)
+            | Setting::Brightness(_)) => Err(Error::UnsupportedSetting(other.kind())),
         }
     }
 
@@ -85,10 +87,11 @@ impl<T: Transport> Device for ExampleMouse<T> {
             dpi_xy: false,
             battery: false,
             oled: None,
+            lighting: None,
         })
     }
 
-    fn read(&mut self, kind: SettingKind) -> Result<Setting> {
+    fn read(&mut self, kind: SettingKind) -> Result<Option<Setting>> {
         Err(Error::UnsupportedSetting(kind))
     }
 

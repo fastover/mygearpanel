@@ -612,10 +612,10 @@ fn read_dpi_xy_returns_both_axes() {
 
     assert_eq!(
         setting,
-        Setting::DpiXy {
+        Some(Setting::DpiXy {
             x: Dpi::new(800).unwrap(),
             y: Dpi::new(1600).unwrap()
-        }
+        })
     );
     assert_eq!(
         transport.written().last().unwrap(),
@@ -633,8 +633,8 @@ fn read_rate_and_lift_off_of_recorded_replies() {
     let rate = mouse.read(SettingKind::PollingRate).unwrap();
     let lift_off = mouse.read(SettingKind::LiftOff).unwrap();
 
-    assert_eq!(rate, Setting::PollingRate(PollingRate::Hz1000));
-    assert_eq!(lift_off, Setting::LiftOff(LiftOff::Medium));
+    assert_eq!(rate, Some(Setting::PollingRate(PollingRate::Hz1000)));
+    assert_eq!(lift_off, Some(Setting::LiftOff(LiftOff::Medium)));
 }
 
 #[test]
@@ -645,7 +645,7 @@ fn read_rate_on_receiver_asks_for_the_wireless_rate() {
 
     let rate = mouse.read(SettingKind::PollingRate).unwrap();
 
-    assert_eq!(rate, Setting::PollingRate(PollingRate::Hz2000));
+    assert_eq!(rate, Some(Setting::PollingRate(PollingRate::Hz2000)));
     assert_eq!(
         transport.written().last().unwrap(),
         &long(&[0x11, 0x01, 0x0c, 0x2a, 0x01])
@@ -660,7 +660,7 @@ fn read_rate_on_cable_asks_for_the_wired_rate() {
 
     let rate = mouse.read(SettingKind::PollingRate).unwrap();
 
-    assert_eq!(rate, Setting::PollingRate(PollingRate::Hz1000));
+    assert_eq!(rate, Some(Setting::PollingRate(PollingRate::Hz1000)));
     assert_eq!(
         transport.written().last().unwrap(),
         &long(&[0x11, 0xff, 0x0c, 0x2a, 0x00])

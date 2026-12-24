@@ -37,6 +37,7 @@ impl<T: Transport> SteelSeriesKeyboard<T> {
                 dpi_xy: false,
                 battery: false,
                 oled: model.oled,
+                lighting: None,
             },
         }
     }
@@ -63,7 +64,7 @@ impl<T: Transport> Device for SteelSeriesKeyboard<T> {
         Ok(self.capabilities.clone())
     }
 
-    fn read(&mut self, kind: SettingKind) -> Result<Setting> {
+    fn read(&mut self, kind: SettingKind) -> Result<Option<Setting>> {
         Err(Error::UnsupportedSetting(kind))
     }
 
