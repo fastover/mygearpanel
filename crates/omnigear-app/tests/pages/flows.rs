@@ -13,7 +13,9 @@ use omnigear_app::oled::{OledInterval, OledMetric};
 use omnigear_app::preferences::Preferences;
 use omnigear_app::sample::{SampleState, devices_in};
 use omnigear_app::updates::UpdateStatus;
-use omnigear_core::{Dpi, LiftOff, PollingRate, Setting, SettingKind};
+use omnigear_core::{
+    Brightness, Dpi, LiftOff, Lighting, PollingRate, RgbColor, Setting, SettingKind,
+};
 use omnigear_i18n::{Language, Strings};
 use omnigear_ui::canvas::DrawCall;
 use omnigear_ui::element::WidgetId;
@@ -767,6 +769,8 @@ fn keyboard_oled_switch_toggles_by_mouse_and_keyboard() {
     let mut app = TestApp::new(vec![keyboard]);
     let strings = app.strings();
 
+    app.click(strings.oled);
+
     // Off by default: interval and metrics cannot be toggled yet.
     assert!(!app.model().preferences.oled_config(key).enabled);
     assert_eq!(app.clickables("5 s"), []);
@@ -799,6 +803,7 @@ fn keyboard_oled_interval_and_metrics_change_by_mouse_and_keyboard() {
     let mut app = TestApp::new(vec![keyboard]);
     let strings = app.strings();
 
+    app.click(strings.oled);
     app.click(strings.oled_live_stats);
     app.effects();
 
@@ -827,4 +832,121 @@ fn keyboard_oled_interval_and_metrics_change_by_mouse_and_keyboard() {
     let cfg = app.model().preferences.oled_config(key);
     assert!(cfg.contains(OledMetric::GpuTemp));
     assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
+}
+
+#[test]
+fn keyboard_lighting_defaults_to_onboard_and_switches_by_mouse_and_keyboard() {
+    let keyboard = steelseries_keyboard();
+    let key = keyboard.key;
+    let mut app = TestApp::new(vec![keyboard]);
+    let strings = app.strings();
+
+    // Fresh keyboard shows Onboard with sliders disabled and sends nothing.
+    assert!(app.shows(strings.lighting));
+    assert_eq!(app.sliders(), Vec::new());
+    assert_eq!(app.effects(), Vec::new());
+
+    // Switch to Static color by mouse click.
+    app.click(strings.lighting_static);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Lighting(Lighting::Static(RgbColor::new(0x00, 0xCC, 0xFF)))
+        )]
+    );
+    // Brightness + R/G/B = 4 enabled sliders.
+    assert_eq!(app.sliders().len(), 4);
+
+    // Pick a preset ColorSwatch (Red #ff0000) via keyboard focus + Activate.
+    let red = RgbColor::new(0xFF, 0x00, 0x00);
+    app.focus(|msg| *msg == Msg::ApplySetting(key, Setting::Lighting(Lighting::Static(red))));
+    app.key(Key::Activate);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Lighting(Lighting::Static(red))
+        )]
+    );
+
+    // Adjust brightness slider via drag and green slider via keyboard arrow.
+    app.press_slider(0, 0.5);
+    app.release_slider(0, 0.5);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Brightness(Brightness::new(50).unwrap())
+        )]
+    );
+    let green_slider = app.sliders()[2];
+    app.focus_element(green_slider);
+    app.key(Key::Right);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Lighting(Lighting::Static(RgbColor::new(0xFF, 0x01, 0x00)))
+        )]
+    );
+
+    // Switch back to Onboard by keyboard and verify sliders disable again;
+    // switching back to Static color recalls the last chosen RGB color.
+    app.focus(|msg| *msg == Msg::ApplySetting(key, Setting::Lighting(Lighting::Onboard)));
+    app.key(Key::Activate);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Lighting(Lighting::Onboard)
+        )]
+    );
+    assert_eq!(app.sliders(), Vec::new());
+
+    app.click(strings.lighting_static);
+    assert_eq!(
+        app.effects(),
+        [Effect::ApplySetting(
+            key,
+            Setting::Lighting(Lighting::Static(RgbColor::new(0xFF, 0x01, 0x00)))
+        )]
+    );
+}
+
+#[test]
+fn keyboard_tabs_switch_between_lighting_and_oled_by_mouse_and_keyboard() {
+    let keyboard = steelseries_keyboard();
+    let mut app = TestApp::new(vec![keyboard.clone()]);
+    let strings = app.strings();
+
+    // Starts on Lighting tab: lighting controls shown, OLED hidden.
+    assert_eq!(app.model().selected_tab, 0);
+    assert!(app.shows(strings.lighting_onboard));
+    assert!(!app.shows(strings.oled_live_stats));
+
+    // Click OLED tab: OLED controls shown, lighting hidden.
+    app.click(strings.oled);
+    assert_eq!(app.model().selected_tab, 1);
+    assert!(app.shows(strings.oled_live_stats));
+    assert!(!app.shows(strings.lighting_onboard));
+    assert_eq!(app.effects(), Vec::new());
+
+    // Switch back to Lighting by keyboard focus + Activate.
+    app.focus(|msg| *msg == Msg::SelectTab(0));
+    app.key(Key::Activate);
+    assert_eq!(app.model().selected_tab, 0);
+    assert!(app.shows(strings.lighting_onboard));
+    assert!(!app.shows(strings.oled_live_stats));
+
+    // Disconnecting keeps both tabs browsable with controls disabled.
+    let mut offline = keyboard;
+    offline.connection = None;
+    app.worker(Msg::DevicesChanged(vec![offline]));
+    assert!(app.shows(strings.not_connected_hint));
+    app.click(strings.oled);
+    assert_eq!(app.model().selected_tab, 1);
+    assert!(app.shows(strings.not_connected_hint));
+    assert!(app.shows(strings.oled_live_stats));
+    assert_eq!(app.clickables(strings.oled_live_stats), []);
 }

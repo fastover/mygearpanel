@@ -5,7 +5,9 @@
 //! thread). [`view`] describes the screen; it only composes widgets of
 //! `omnigear_ui::widget`. Neither touches the OS, so both are unit tested.
 
-use omnigear_core::{Battery, DeviceInfo, DeviceKind, Dpi, Setting, SettingKind};
+use omnigear_core::{
+    Battery, Brightness, DeviceInfo, DeviceKind, Dpi, Lighting, RgbColor, Setting, SettingKind,
+};
 use omnigear_i18n::{Language, Strings};
 use omnigear_ui::shell::{MenuItem, ShellState, TaskbarWidget, TrayLine, WidgetId};
 use omnigear_ui::widget::{
@@ -53,9 +55,14 @@ pub enum Page {
 /// A tab shown for the selected device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceTab {
-    /// Core device settings.
+    /// Core device settings (sensitivity, polling rate, lift-off, future
+    /// general keyboard settings).
     #[default]
     Settings,
+    /// RGB lighting and brightness.
+    Lighting,
+    /// Monochrome OLED display.
+    Oled,
 }
 
 /// How a connected device is shown.
@@ -158,6 +165,13 @@ pub struct Model {
     /// it, when the request fails (the device keeps its value, and the page
     /// shows that value again), or when the device goes away.
     pub pending_dpi: Vec<(DeviceKey, Dpi, Dpi)>,
+    /// Lighting mode asked of a device that the worker has not reported yet.
+    pub pending_lighting: Vec<(DeviceKey, Lighting)>,
+    /// Brightness asked of a device that the worker has not reported yet.
+    pub pending_brightness: Vec<(DeviceKey, Brightness)>,
+    /// Last static RGB color chosen or reported for a device, recalled when
+    /// switching back from onboard to static lighting.
+    pub last_static_color: Vec<(DeviceKey, RgbColor)>,
     /// Index of the selected device in `devices`.
     pub selected_device: usize,
     /// Index of the selected tab for the selected device.
@@ -380,7 +394,7 @@ pub fn update(model: &mut Model, msg: Msg) -> Effect {
             gallery::update(&mut model.gallery, msg);
             Effect::None
         }
-        Msg::ApplySetting(device, setting) => Effect::ApplySetting(device, setting),
+        Msg::ApplySetting(device, setting) => apply_setting(model, device, setting),
         Msg::SetDpi(device, axis, value) => set_dpi(model, device, axis, value),
         Msg::SetSeparateXy(device, separate) => set_separate_xy(model, device, separate),
         Msg::DismissProblem => {
@@ -654,6 +668,25 @@ fn devices_changed(model: &mut Model, views: Vec<DeviceView>) -> Effect {
             view.key == key && view.connection.is_some() && mouse_page::dpi_xy(view) != Some((x, y))
         })
     });
+    model.pending_lighting.retain(|&(key, expected)| {
+        views.iter().any(|view| {
+            view.key == key
+                && view.connection.is_some()
+                && keyboard_page::lighting(view) != Some(expected)
+        })
+    });
+    model.pending_brightness.retain(|&(key, expected)| {
+        views.iter().any(|view| {
+            view.key == key
+                && view.connection.is_some()
+                && keyboard_page::brightness(view) != Some(expected)
+        })
+    });
+    for view in &views {
+        if let Some(Lighting::Static(color)) = keyboard_page::lighting(view) {
+            remember_static_color(model, view.key, color);
+        }
+    }
     let low: Vec<String> = model
         .low_battery
         .check(&views)
@@ -751,7 +784,65 @@ fn shown_dpi_xy(model: &Model, view: &DeviceView) -> Option<(Dpi, Dpi)> {
         .or_else(|| mouse_page::dpi_xy(view))
 }
 
-/// Records a failed device action, clearing stale pending DPI values.
+/// Records optimistic UI state for lighting/brightness requests and forwards
+/// `setting` to the device worker.
+fn apply_setting(model: &mut Model, device: DeviceKey, setting: Setting) -> Effect {
+    match setting {
+        Setting::Lighting(lighting) => {
+            model.pending_lighting.retain(|&(key, _)| key != device);
+            model.pending_lighting.push((device, lighting));
+            if let Lighting::Static(color) = lighting {
+                remember_static_color(model, device, color);
+            }
+        }
+        Setting::Brightness(brightness) => {
+            model.pending_brightness.retain(|&(key, _)| key != device);
+            model.pending_brightness.push((device, brightness));
+        }
+        Setting::Dpi(_) | Setting::DpiXy { .. } | Setting::PollingRate(_) | Setting::LiftOff(_) => {
+        }
+    }
+    Effect::ApplySetting(device, setting)
+}
+
+/// Remembers `color` as the last static color chosen for `device`.
+fn remember_static_color(model: &mut Model, device: DeviceKey, color: RgbColor) {
+    model.last_static_color.retain(|&(key, _)| key != device);
+    model.last_static_color.push((device, color));
+}
+
+/// Returns the lighting state to display for `view`.
+fn shown_lighting(model: &Model, view: &DeviceView) -> keyboard_page::LightingState {
+    let mode = model
+        .pending_lighting
+        .iter()
+        .find(|&&(key, _)| key == view.key)
+        .map(|&(_, lighting)| lighting)
+        .or_else(|| keyboard_page::lighting(view))
+        .unwrap_or(Lighting::Onboard);
+    let color = match mode {
+        Lighting::Static(color) => color,
+        Lighting::Onboard => model
+            .last_static_color
+            .iter()
+            .find(|&&(key, _)| key == view.key)
+            .map_or(keyboard_page::DEFAULT_STATIC_COLOR, |&(_, color)| color),
+    };
+    let brightness = model
+        .pending_brightness
+        .iter()
+        .find(|&&(key, _)| key == view.key)
+        .map(|&(_, brightness)| brightness)
+        .or_else(|| keyboard_page::brightness(view))
+        .unwrap_or(Brightness::FULL);
+    keyboard_page::LightingState {
+        mode,
+        color,
+        brightness,
+    }
+}
+
+/// Records a failed device action, clearing stale pending values.
 fn apply_failed(model: &mut Model, failure: DeviceFailure) {
     let dpi_failed = matches!(
         failure.setting,
@@ -759,6 +850,16 @@ fn apply_failed(model: &mut Model, failure: DeviceFailure) {
     );
     if dpi_failed {
         model.pending_dpi.retain(|&(key, ..)| key != failure.device);
+    }
+    if matches!(failure.setting, Some(SettingKind::Lighting) | None) {
+        model
+            .pending_lighting
+            .retain(|&(key, _)| key != failure.device);
+    }
+    if matches!(failure.setting, Some(SettingKind::Brightness) | None) {
+        model
+            .pending_brightness
+            .retain(|&(key, _)| key != failure.device);
     }
     if !is_link_failure_of_worker(failure) {
         model.device_problem = Some(DeviceProblem::Failed(failure));
@@ -799,11 +900,28 @@ fn set_separate_xy(model: &mut Model, device: DeviceKey, separate: bool) -> Effe
     }
 }
 
-fn device_tabs(view: &DeviceView) -> Vec<DeviceTab> {
+fn has_general_settings(view: &DeviceView) -> bool {
     match view.info.kind {
-        DeviceKind::Mouse | DeviceKind::Keyboard => vec![DeviceTab::Settings],
-        DeviceKind::Headset => Vec::new(),
+        DeviceKind::Mouse => true,
+        DeviceKind::Keyboard | DeviceKind::Headset => view
+            .supported
+            .iter()
+            .any(|kind| !matches!(kind, SettingKind::Lighting | SettingKind::Brightness)),
     }
+}
+
+fn device_tabs(view: &DeviceView) -> Vec<DeviceTab> {
+    let mut tabs = Vec::new();
+    if has_general_settings(view) {
+        tabs.push(DeviceTab::Settings);
+    }
+    if keyboard_page::has_lighting(view) {
+        tabs.push(DeviceTab::Lighting);
+    }
+    if view.capabilities.oled.is_some() {
+        tabs.push(DeviceTab::Oled);
+    }
+    tabs
 }
 
 fn selected_device_tab_count(model: &Model) -> usize {
@@ -954,6 +1072,8 @@ fn main_page(model: &Model) -> Element<Msg> {
                 .map(|(index, tab)| {
                     let label = match tab {
                         DeviceTab::Settings => strings.settings,
+                        DeviceTab::Lighting => strings.lighting,
+                        DeviceTab::Oled => strings.oled,
                     };
                     (label.to_owned(), Msg::SelectTab(index))
                 })
@@ -963,17 +1083,19 @@ fn main_page(model: &Model) -> Element<Msg> {
             }
             if let Some(active) = tabs.get(model.selected_tab) {
                 match active {
-                    DeviceTab::Settings => match view.info.kind {
-                        DeviceKind::Keyboard => {
-                            let oled = model.preferences.oled_config(view.key);
-                            sections.push(keyboard_page::settings(view, &oled, strings));
-                        }
-                        DeviceKind::Mouse | DeviceKind::Headset => {
-                            let separate = model.separate_xy.contains(&view.key);
-                            let dpi = shown_dpi_xy(model, view);
-                            sections.push(mouse_page::settings(view, dpi, separate, strings));
-                        }
-                    },
+                    DeviceTab::Settings => {
+                        let separate = model.separate_xy.contains(&view.key);
+                        let dpi = shown_dpi_xy(model, view);
+                        sections.push(mouse_page::settings(view, dpi, separate, strings));
+                    }
+                    DeviceTab::Lighting => {
+                        let lighting = shown_lighting(model, view);
+                        sections.push(keyboard_page::lighting_tab(view, lighting, strings));
+                    }
+                    DeviceTab::Oled => {
+                        let oled = model.preferences.oled_config(view.key);
+                        sections.push(keyboard_page::oled_tab(view, &oled, strings));
+                    }
                 }
             }
         }
@@ -2639,6 +2761,55 @@ mod tests {
                 .iter()
                 .any(|msg| matches!(msg, Msg::SelectTab(_)))
         );
+    }
+
+    #[test]
+    fn device_tabs_for_keyboard_follow_supported_domains() {
+        let mut keyboard = DeviceView {
+            key: DeviceKey::new(0x1038, 0x1610),
+            info: DeviceInfo {
+                vendor_id: 0x1038,
+                product_id: 0x1610,
+                name: "Apex Pro".to_owned(),
+                kind: DeviceKind::Keyboard,
+            },
+            connection: Some(omnigear_core::Connection::Wired),
+            last_connection: omnigear_core::Connection::Wired,
+            capabilities: omnigear_core::Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: Some(omnigear_core::OledSpec {
+                    width: 128,
+                    height: 40,
+                }),
+                lighting: Some(omnigear_core::LightingCapabilities {
+                    static_color: true,
+                    onboard: true,
+                    brightness: omnigear_core::BrightnessControl::StaticColorOnly,
+                }),
+            },
+            supported: vec![SettingKind::Brightness, SettingKind::Lighting],
+            settings: Vec::new(),
+            battery: None,
+        };
+
+        assert_eq!(
+            device_tabs(&keyboard),
+            vec![DeviceTab::Lighting, DeviceTab::Oled]
+        );
+
+        keyboard.supported.push(SettingKind::PollingRate);
+        assert_eq!(
+            device_tabs(&keyboard),
+            vec![DeviceTab::Settings, DeviceTab::Lighting, DeviceTab::Oled]
+        );
+
+        keyboard.supported.clear();
+        keyboard.capabilities.lighting = None;
+        assert_eq!(device_tabs(&keyboard), vec![DeviceTab::Oled]);
     }
 
     #[test]
