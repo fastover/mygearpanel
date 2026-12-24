@@ -30,11 +30,12 @@ again every time the mouse connects, so keep it running.
 <!-- devices:steelseries:start -->
 | Model | Kind | Connections | Settings |
 | ----- | ---- | ----------- | -------- |
-| Apex Pro | keyboard | cable (USB `1038:1610`) | OLED live stats (128x40) |
+| Apex Pro | keyboard | cable (USB `1038:1610`) | static RGB lighting, brightness, OLED live stats (128x40) |
 <!-- devices:steelseries:end -->
 
-Turn the live stats on in the app; the `omnigear` command has no setting for
-them. The protocol behind them: [protocols/steelseries.md](protocols/steelseries.md).
+Change lighting and brightness in the app or with the `omnigear` command
+([CLI.md](CLI.md)); OLED live stats are set in the app. The protocol behind
+them: [protocols/steelseries.md](protocols/steelseries.md).
 
 ## Untested
 

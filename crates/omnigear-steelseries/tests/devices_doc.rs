@@ -14,7 +14,7 @@ use omnigear_steelseries::{MODELS, Model};
 
 const START: &str = "<!-- devices:steelseries:start -->";
 const END: &str = "<!-- devices:steelseries:end -->";
-const SETTINGS: &str = "OLED live stats (128x40)";
+const SETTINGS: &str = "static RGB lighting, brightness, OLED live stats (128x40)";
 
 fn devices_md() -> &'static Path {
     Path::new(concat!(
