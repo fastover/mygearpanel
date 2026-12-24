@@ -157,6 +157,7 @@ pub fn steelseries_keyboard() -> DeviceView {
                 width: 128,
                 height: 40,
             }),
+            lighting: None,
         },
         supported: Vec::new(),
         settings: Vec::new(),

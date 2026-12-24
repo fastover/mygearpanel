@@ -149,6 +149,7 @@ impl<T: Transport> LogitechMouse<T> {
                 dpi_xy: false,
                 battery: false,
                 oled: None,
+                lighting: None,
             },
             supported: Vec::new(),
             notifications: VecDeque::new(),
@@ -294,6 +295,7 @@ impl<T: Transport> LogitechMouse<T> {
             dpi_xy: sensor.dpi_xy,
             battery: self.features.battery.is_some(),
             oled: None,
+            lighting: None,
         };
         self.supported = [
             (SettingKind::Dpi, true),
@@ -518,6 +520,7 @@ impl<T: Transport> Device for LogitechMouse<T> {
             }
             Setting::PollingRate(rate) => self.set_rate(rate),
             Setting::LiftOff(lift_off) => self.set_lift_off(lift_off),
+            Setting::Lighting(_) | Setting::Brightness(_) => Err(Error::UnsupportedSetting(kind)),
         }
     }
 
@@ -530,18 +533,18 @@ impl<T: Transport> Device for LogitechMouse<T> {
     }
 
     /// Reads one setting. For [`SettingKind::Dpi`] it returns the X DPI.
-    fn read(&mut self, kind: SettingKind) -> Result<Setting> {
+    fn read(&mut self, kind: SettingKind) -> Result<Option<Setting>> {
         if !self.supported.contains(&kind) {
             return Err(Error::UnsupportedSetting(kind));
         }
         match kind {
             SettingKind::Dpi => {
                 let (x, _) = decode_dpi(&self.read_dpi()?.params)?;
-                Ok(Setting::Dpi(x))
+                Ok(Some(Setting::Dpi(x)))
             }
             SettingKind::DpiXy => {
                 let (x, y) = decode_dpi(&self.read_dpi()?.params)?;
-                Ok(Setting::DpiXy { x, y })
+                Ok(Some(Setting::DpiXy { x, y }))
             }
             SettingKind::PollingRate => {
                 let reply = self.request(
@@ -549,11 +552,12 @@ impl<T: Transport> Device for LogitechMouse<T> {
                     RATE_GET,
                     &encode_get_rate(self.connection),
                 )?;
-                Ok(Setting::PollingRate(decode_rate(&reply.params)?))
+                Ok(Some(Setting::PollingRate(decode_rate(&reply.params)?)))
             }
-            SettingKind::LiftOff => {
-                Ok(Setting::LiftOff(decode_lift_off(&self.read_dpi()?.params)?))
-            }
+            SettingKind::LiftOff => Ok(Some(Setting::LiftOff(decode_lift_off(
+                &self.read_dpi()?.params,
+            )?))),
+            SettingKind::Lighting | SettingKind::Brightness => Err(Error::UnsupportedSetting(kind)),
         }
     }
 

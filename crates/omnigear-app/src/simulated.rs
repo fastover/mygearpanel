@@ -249,13 +249,14 @@ impl Device for SimulatedDevice {
         Ok(self.sample.capabilities.clone())
     }
 
-    fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Setting> {
+    fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
         // The sample mouse has a value for every setting it supports.
         self.sample
             .settings
             .iter()
             .find(|value| value.kind() == kind)
             .copied()
+            .map(Some)
             .ok_or(Error::UnsupportedSetting(kind))
     }
 
@@ -749,7 +750,7 @@ mod tests {
 
         device.apply(dpi).unwrap();
 
-        assert_eq!(device.read(SettingKind::Dpi).unwrap(), dpi);
+        assert_eq!(device.read(SettingKind::Dpi).unwrap(), Some(dpi));
     }
 
     #[test]

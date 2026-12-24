@@ -98,6 +98,10 @@ pub struct Strings {
     pub setting_polling_rate: &'static str,
     /// A setting, as named in failure messages: "lift-off distance (LOD)".
     pub setting_lift_off: &'static str,
+    /// A setting, as named in failure messages: "lighting".
+    pub setting_lighting: &'static str,
+    /// A setting, as named in failure messages: "brightness".
+    pub setting_brightness: &'static str,
     /// Every setting at once, as named in failure messages: "settings".
     pub setting_all: &'static str,
     /// A device did not take a value the user chose, with the setting

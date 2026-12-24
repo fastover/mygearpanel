@@ -167,6 +167,174 @@ impl FromStr for LiftOff {
     }
 }
 
+/// A 24-bit RGB color (red, green, blue).
+///
+/// # Examples
+///
+/// ```
+/// use omnigear_core::{Brightness, RgbColor};
+///
+/// let cyan: RgbColor = "#00aaff".parse()?;
+/// assert_eq!(cyan, RgbColor::new(0x00, 0xAA, 0xFF));
+/// assert_eq!(cyan.to_string(), "#00aaff");
+/// assert_eq!(cyan.scale(Brightness::new(50)?), RgbColor::new(0x00, 0x55, 0x80));
+/// # Ok::<(), omnigear_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RgbColor {
+    /// Red channel (`0..=255`).
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+}
+
+impl RgbColor {
+    /// Creates a color from its red, green and blue channels.
+    #[must_use]
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Returns this color scaled by `brightness`, rounding each channel to the
+    /// nearest integer.
+    #[must_use]
+    pub const fn scale(self, brightness: Brightness) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "channel <= 255 and percent <= 100, so (channel * percent + 50) / 100 <= 255"
+        )]
+        const fn scale_channel(channel: u8, percent: u16) -> u8 {
+            ((channel as u16 * percent + 50) / 100) as u8
+        }
+        let percent = brightness.get() as u16;
+        Self {
+            r: scale_channel(self.r, percent),
+            g: scale_channel(self.g, percent),
+            b: scale_channel(self.b, percent),
+        }
+    }
+}
+
+impl fmt::Display for RgbColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl FromStr for RgbColor {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        let hex = text.strip_prefix('#').unwrap_or(text);
+        if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::InvalidValue {
+                setting: SettingKind::Lighting,
+                reason: format!("{text:?} is not a hex color like 00aaff"),
+            });
+        }
+        let channel = |range: std::ops::Range<usize>| {
+            u8::from_str_radix(&hex[range], 16).map_err(|_| Error::InvalidValue {
+                setting: SettingKind::Lighting,
+                reason: format!("{text:?} is not a hex color like 00aaff"),
+            })
+        };
+        Ok(Self {
+            r: channel(0..2)?,
+            g: channel(2..4)?,
+            b: channel(4..6)?,
+        })
+    }
+}
+
+/// Lighting brightness in percent, guaranteed to be within
+/// [`Brightness::MIN`]..=[`Brightness::MAX`].
+///
+/// # Examples
+///
+/// ```
+/// use omnigear_core::Brightness;
+///
+/// assert_eq!(Brightness::new(80)?.get(), 80);
+/// assert!(Brightness::new(101).is_err());
+/// # Ok::<(), omnigear_core::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Brightness(u8);
+
+impl Brightness {
+    /// The lowest brightness accepted (off).
+    pub const MIN: u8 = 0;
+    /// The highest brightness accepted (full).
+    pub const MAX: u8 = 100;
+    /// Full brightness (100%).
+    pub const FULL: Self = Self(Self::MAX);
+
+    /// Creates a brightness value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidValue`] if `value` is outside
+    /// [`Brightness::MIN`]..=[`Brightness::MAX`].
+    pub fn new(value: u8) -> Result<Self> {
+        if (Self::MIN..=Self::MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(Error::InvalidValue {
+                setting: SettingKind::Brightness,
+                reason: format!("{value} is outside {}..={}", Self::MIN, Self::MAX),
+            })
+        }
+    }
+
+    /// Returns the brightness as a percentage (`0..=100`).
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl fmt::Display for Brightness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}%", self.0)
+    }
+}
+
+/// Lighting mode of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lighting {
+    /// Use the device's own onboard lighting profile.
+    Onboard,
+    /// Show one static RGB color across the device.
+    Static(RgbColor),
+}
+
+impl fmt::Display for Lighting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Onboard => f.write_str("onboard"),
+            Self::Static(color) => color.fmt(f),
+        }
+    }
+}
+
+impl FromStr for Lighting {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        if text == "onboard" {
+            return Ok(Self::Onboard);
+        }
+        text.parse::<RgbColor>()
+            .map(Self::Static)
+            .map_err(|_| Error::InvalidValue {
+                setting: SettingKind::Lighting,
+                reason: format!("{text:?} is not onboard or a hex color like 00aaff"),
+            })
+    }
+}
+
 /// One change to apply to a device, together with its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
@@ -183,6 +351,10 @@ pub enum Setting {
     PollingRate(PollingRate),
     /// Lift-off distance.
     LiftOff(LiftOff),
+    /// Lighting mode or static color.
+    Lighting(Lighting),
+    /// Lighting brightness.
+    Brightness(Brightness),
 }
 
 impl Setting {
@@ -194,6 +366,8 @@ impl Setting {
             Self::DpiXy { .. } => SettingKind::DpiXy,
             Self::PollingRate(_) => SettingKind::PollingRate,
             Self::LiftOff(_) => SettingKind::LiftOff,
+            Self::Lighting(_) => SettingKind::Lighting,
+            Self::Brightness(_) => SettingKind::Brightness,
         }
     }
 }
@@ -210,6 +384,10 @@ pub enum SettingKind {
     PollingRate,
     /// See [`Setting::LiftOff`].
     LiftOff,
+    /// See [`Setting::Lighting`].
+    Lighting,
+    /// See [`Setting::Brightness`].
+    Brightness,
 }
 
 impl fmt::Display for SettingKind {
@@ -219,6 +397,8 @@ impl fmt::Display for SettingKind {
             Self::DpiXy => "DPI (X/Y)",
             Self::PollingRate => "polling rate",
             Self::LiftOff => "lift-off distance",
+            Self::Lighting => "lighting",
+            Self::Brightness => "brightness",
         };
         f.write_str(name)
     }
@@ -320,6 +500,8 @@ mod tests {
     fn setting_kind_display_names_dpi_xy_and_lift_off() {
         assert_eq!(SettingKind::DpiXy.to_string(), "DPI (X/Y)");
         assert_eq!(SettingKind::LiftOff.to_string(), "lift-off distance");
+        assert_eq!(SettingKind::Lighting.to_string(), "lighting");
+        assert_eq!(SettingKind::Brightness.to_string(), "brightness");
     }
 
     #[test]
@@ -327,5 +509,91 @@ mod tests {
         let setting = Setting::PollingRate(PollingRate::Hz1000);
 
         assert_eq!(setting.kind(), SettingKind::PollingRate);
+        assert_eq!(
+            Setting::Lighting(Lighting::Onboard).kind(),
+            SettingKind::Lighting
+        );
+        assert_eq!(
+            Setting::Brightness(Brightness::new(50).unwrap()).kind(),
+            SettingKind::Brightness
+        );
+    }
+
+    #[test]
+    fn rgb_color_parses_hex_with_or_without_hash() {
+        assert_eq!(
+            "#00AAff".parse::<RgbColor>().unwrap(),
+            RgbColor::new(0x00, 0xAA, 0xFF)
+        );
+        assert_eq!(
+            "123456".parse::<RgbColor>().unwrap(),
+            RgbColor::new(0x12, 0x34, 0x56)
+        );
+        assert_eq!(RgbColor::new(0x00, 0xAA, 0xFF).to_string(), "#00aaff");
+    }
+
+    #[test]
+    fn rgb_color_rejects_malformed_hex() {
+        for bad in ["", "#", "#fff", "#12345g", "#1234567", "red"] {
+            let err = bad.parse::<RgbColor>().unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    Error::InvalidValue {
+                        setting: SettingKind::Lighting,
+                        ..
+                    }
+                ),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rgb_color_scales_by_brightness() {
+        let color = RgbColor::new(0xFF, 0x80, 0x00);
+
+        assert_eq!(
+            color.scale(Brightness::new(0).unwrap()),
+            RgbColor::new(0, 0, 0)
+        );
+        assert_eq!(color.scale(Brightness::new(100).unwrap()), color);
+        assert_eq!(
+            color.scale(Brightness::new(50).unwrap()),
+            RgbColor::new(128, 64, 0)
+        );
+    }
+
+    #[test]
+    fn brightness_at_bounds_is_accepted_and_above_max_is_rejected() {
+        assert_eq!(Brightness::new(Brightness::MIN).unwrap().get(), 0);
+        assert_eq!(Brightness::new(Brightness::MAX).unwrap().get(), 100);
+        assert_eq!(Brightness::new(75).unwrap().to_string(), "75%");
+        assert!(matches!(
+            Brightness::new(101),
+            Err(Error::InvalidValue {
+                setting: SettingKind::Brightness,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn lighting_parses_onboard_and_static_colors() {
+        let onboard: Lighting = "onboard".parse().unwrap();
+        let cyan: Lighting = "#00ccff".parse().unwrap();
+
+        assert_eq!(onboard, Lighting::Onboard);
+        assert_eq!(onboard.to_string(), "onboard");
+        assert_eq!(cyan, Lighting::Static(RgbColor::new(0x00, 0xCC, 0xFF)));
+        assert_eq!(cyan.to_string(), "#00ccff");
+        assert!(matches!(
+            "rainbow".parse::<Lighting>(),
+            Err(Error::InvalidValue {
+                setting: SettingKind::Lighting,
+                ..
+            })
+        ));
     }
 }

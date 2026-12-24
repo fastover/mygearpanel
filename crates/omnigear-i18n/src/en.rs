@@ -40,6 +40,8 @@ pub(crate) const EN: Strings = Strings {
     setting_dpi_xy: "X/Y sensitivity",
     setting_polling_rate: "polling rate",
     setting_lift_off: "lift-off distance (LOD)",
+    setting_lighting: "lighting",
+    setting_brightness: "brightness",
     setting_all: "settings",
     failure_apply,
     failure_restore,

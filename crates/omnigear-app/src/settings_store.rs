@@ -36,7 +36,9 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use omnigear_core::{Connection, Dpi, LiftOff, PollingRate, Setting, SettingKind};
+use omnigear_core::{
+    Brightness, Connection, Dpi, LiftOff, Lighting, PollingRate, Setting, SettingKind,
+};
 
 /// What a line of the file is wrong with. Only used to word the message
 /// that goes to stderr when the file is set aside.
@@ -276,6 +278,8 @@ const fn kind_name(kind: SettingKind) -> &'static str {
         SettingKind::DpiXy => "dpi_xy",
         SettingKind::PollingRate => "polling_rate",
         SettingKind::LiftOff => "lift_off",
+        SettingKind::Lighting => "lighting",
+        SettingKind::Brightness => "brightness",
     }
 }
 
@@ -304,6 +308,8 @@ fn value_text(setting: Setting) -> String {
         Setting::DpiXy { x, y } => format!("{},{}", x.get(), y.get()),
         Setting::PollingRate(rate) => rate.as_hz().to_string(),
         Setting::LiftOff(lift_off) => lift_off.to_string(),
+        Setting::Lighting(lighting) => lighting.to_string(),
+        Setting::Brightness(brightness) => brightness.get().to_string(),
     }
 }
 
@@ -353,6 +359,8 @@ fn kind_from_name(name: &str) -> Option<SettingKind> {
         SettingKind::DpiXy,
         SettingKind::PollingRate,
         SettingKind::LiftOff,
+        SettingKind::Lighting,
+        SettingKind::Brightness,
     ]
     .into_iter()
     .find(|kind| kind_name(*kind) == name)
@@ -389,6 +397,19 @@ fn parse_value(kind: SettingKind, value: &str) -> Result<Setting, LineError> {
             .parse::<LiftOff>()
             .map(Setting::LiftOff)
             .map_err(|err| err.to_string()),
+        SettingKind::Lighting => value
+            .parse::<Lighting>()
+            .map(Setting::Lighting)
+            .map_err(|err| err.to_string()),
+        SettingKind::Brightness => {
+            let raw = number(value)?;
+            let percent = u8::try_from(raw).map_err(|_| {
+                format!("{raw} is outside {}..={}", Brightness::MIN, Brightness::MAX)
+            })?;
+            Brightness::new(percent)
+                .map(Setting::Brightness)
+                .map_err(|err| err.to_string())
+        }
     }
 }
 
@@ -571,6 +592,19 @@ mod tests {
             Setting::PollingRate(PollingRate::Hz4000),
             Some(Connection::Wired),
         );
+        let keyboard = DeviceKey::new(0x1038, 0x1610);
+        store.set(
+            keyboard,
+            Setting::Lighting(Lighting::Static(omnigear_core::RgbColor::new(
+                0x00, 0xCC, 0xFF,
+            ))),
+            None,
+        );
+        store.set(
+            keyboard,
+            Setting::Brightness(Brightness::new(75).unwrap()),
+            None,
+        );
 
         store.save(&dir.file()).unwrap();
         let loaded = SettingsStore::load(&dir.file());
@@ -583,7 +617,47 @@ mod tests {
                 y: dpi(1600)
             })
         );
+        assert_eq!(
+            loaded.get(keyboard, SettingKind::Lighting, None),
+            Some(Setting::Lighting(Lighting::Static(
+                omnigear_core::RgbColor::new(0x00, 0xCC, 0xFF)
+            )))
+        );
+        assert_eq!(
+            loaded.get(keyboard, SettingKind::Brightness, None),
+            Some(Setting::Brightness(Brightness::new(75).unwrap()))
+        );
         assert_no_temp_files(&dir.0);
+    }
+
+    #[test]
+    fn onboard_lighting_and_invalid_lighting_or_brightness_behave_as_expected() {
+        let dir = TempDir::new("lighting-variants");
+        let keyboard = DeviceKey::new(0x1038, 0x1610);
+        let mut store = SettingsStore::default();
+        store.set(keyboard, Setting::Lighting(Lighting::Onboard), None);
+        store.set(
+            keyboard,
+            Setting::Brightness(Brightness::new(0).unwrap()),
+            None,
+        );
+        store.save(&dir.file()).unwrap();
+
+        assert_eq!(SettingsStore::load(&dir.file()), store);
+
+        for bad in [
+            "1038:1610.lighting = rainbow\n",
+            "1038:1610.brightness = 150\n",
+        ] {
+            let bad_dir = TempDir::new("bad-lighting");
+            fs::write(bad_dir.file(), bad).unwrap();
+
+            assert_eq!(
+                SettingsStore::load(&bad_dir.file()),
+                SettingsStore::default()
+            );
+            assert!(with_suffix(&bad_dir.file(), ".bad").exists());
+        }
     }
 
     #[test]

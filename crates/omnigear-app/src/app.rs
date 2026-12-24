@@ -728,7 +728,10 @@ fn request_dpi(model: &mut Model, device: DeviceKey, setting: Setting) -> Effect
     let (x, y) = match setting {
         Setting::Dpi(dpi) => (dpi, dpi),
         Setting::DpiXy { x, y } => (x, y),
-        Setting::PollingRate(_) | Setting::LiftOff(_) => {
+        Setting::PollingRate(_)
+        | Setting::LiftOff(_)
+        | Setting::Lighting(_)
+        | Setting::Brightness(_) => {
             return Effect::ApplySetting(device, setting);
         }
     };
@@ -1581,6 +1584,7 @@ mod tests {
                 dpi_xy: false,
                 battery: false,
                 oled: None,
+                lighting: None,
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -1704,6 +1708,7 @@ mod tests {
                 dpi_xy: true,
                 battery: true,
                 oled: None,
+                lighting: None,
             },
             supported: vec![
                 omnigear_core::SettingKind::Dpi,
@@ -1807,6 +1812,7 @@ mod tests {
                     width: 128,
                     height: 40,
                 }),
+                lighting: None,
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -1884,6 +1890,7 @@ mod tests {
                     width: 128,
                     height: 40,
                 }),
+                lighting: None,
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -2653,6 +2660,7 @@ mod tests {
                 dpi_xy: false,
                 battery: false,
                 oled: None,
+                lighting: None,
             },
             supported: Vec::new(),
             settings: Vec::new(),
