@@ -104,6 +104,7 @@ trimmed with an ellipsis (`Canvas::text_trimmed`); everything else wraps.
 | Need | Widget |
 | ---- | ------ |
 | one of a few fixed values (DPI presets, polling rates, lift-off) | `SegmentedControl` |
+| a preset RGB color | `ColorSwatch` |
 | a value from a range | `Slider` plus `NumberField` for the exact value |
 | on or off | `Switch` |
 | an action | `Button` (one filled primary per card at most; others secondary) |

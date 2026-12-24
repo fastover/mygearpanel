@@ -10,10 +10,10 @@ use std::rc::Rc;
 use omnigear_core::PollingRate;
 use omnigear_i18n::{Language, Strings};
 use omnigear_ui::widget::{
-    Banner, BatteryBadge, Button, Card, Label, NavItem, ProgressBar, RingGauge, SegmentedControl,
-    Sidebar, StatTile, Switch, Tabs,
+    Banner, BatteryBadge, Button, Card, ColorSwatch, Label, NavItem, ProgressBar, RingGauge,
+    SegmentedControl, Sidebar, StatTile, Switch, Tabs,
 };
-use omnigear_ui::{Align, Element, Glyph, Length, Space, TextRole};
+use omnigear_ui::{Align, Color, Element, Glyph, Length, Space, TextRole};
 
 use crate::app::{Msg, page};
 use crate::mouse_page;
@@ -21,6 +21,11 @@ use crate::sample::{MOUSE_NAME, sample_dpi};
 
 /// DPI steps offered by the sample sensitivity control.
 const DPI_STEPS: [u32; 4] = [400, 800, 1600, 3200];
+
+/// Sample colors shown in the [`ColorSwatch`] section.
+const SWATCH_COLORS: [u32; 6] = [
+    0xff_00_00, 0xff_66_00, 0x00_cc_44, 0x00_cc_ff, 0x99_33_ff, 0xff_ff_ff,
+];
 
 /// Number of sample tabs; every language has the same number.
 const TAB_COUNT: usize = Language::English.strings().gallery_tabs.len();
@@ -54,6 +59,8 @@ pub struct Gallery {
     pub sensitivity: u32,
     /// Whether the sample switch is on.
     pub switch: bool,
+    /// Selected index of the sample color swatches.
+    pub swatch: usize,
 }
 
 impl Default for Gallery {
@@ -65,6 +72,7 @@ impl Default for Gallery {
             polling_rate: 3,
             sensitivity: 1600,
             switch: false,
+            swatch: 3,
         }
     }
 }
@@ -84,6 +92,8 @@ pub enum GalleryMsg {
     SetSensitivity(u32),
     /// The sample switch was clicked.
     ToggleSwitch,
+    /// A color swatch was picked.
+    SelectSwatch(usize),
     /// The action of a sample banner was clicked; the banner stays.
     DismissSample,
 }
@@ -106,6 +116,7 @@ pub fn update(gallery: &mut Gallery, msg: GalleryMsg) {
         GalleryMsg::SelectPollingRate(index) => {
             (index, PollingRate::ALL.len(), &mut gallery.polling_rate)
         }
+        GalleryMsg::SelectSwatch(index) => (index, SWATCH_COLORS.len(), &mut gallery.swatch),
     };
     if index < count {
         *field = index;
@@ -146,6 +157,7 @@ pub fn view(gallery: &Gallery, strings: &Strings) -> Element<Msg> {
             section("Card, SegmentedControl", settings(gallery, strings)),
             section("Banner", banners(strings)),
             section("Slider, NumberField, Switch", sensitivity(gallery, strings)),
+            section("ColorSwatch", color_swatches(gallery)),
             section("RingGauge, Button", status_and_buttons(strings)),
         ],
     )
@@ -310,6 +322,22 @@ fn sensitivity(gallery: &Gallery, strings: &Strings) -> Element<Msg> {
     ])
 }
 
+/// Returns clickable sample color swatches followed by a disabled one.
+fn color_swatches(gallery: &Gallery) -> Element<Msg> {
+    let mut items: Vec<Element<Msg>> = SWATCH_COLORS
+        .iter()
+        .enumerate()
+        .map(|(index, &rgb)| {
+            ColorSwatch::new(Color::from_hex(rgb))
+                .selected(index == gallery.swatch)
+                .on_click(gallery_msg(GalleryMsg::SelectSwatch(index)))
+                .into()
+        })
+        .collect();
+    items.push(ColorSwatch::new(Color::from_hex(SWATCH_COLORS[0])).into());
+    Element::row(items).spacing(Space::S)
+}
+
 fn status_and_buttons(strings: &Strings) -> Element<Msg> {
     let battery = Element::row(vec![
         RingGauge::new(0.85).icon(Glyph::BATTERY).into(),
@@ -418,6 +446,15 @@ mod tests {
         update(&mut gallery, GalleryMsg::ToggleSwitch);
 
         assert!(gallery.switch);
+    }
+
+    #[test]
+    fn gallery_update_selects_swatch() {
+        let mut gallery = Gallery::default();
+
+        update(&mut gallery, GalleryMsg::SelectSwatch(1));
+
+        assert_eq!(gallery.swatch, 1);
     }
 
     #[test]

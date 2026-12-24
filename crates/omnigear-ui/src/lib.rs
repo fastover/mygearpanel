@@ -56,4 +56,4 @@ pub use canvas::{Canvas, RecordingCanvas, TextMeasure};
 pub use element::{Align, Element, Length};
 pub use geometry::{Point, Rect, Size};
 pub use program::{Cursor, InputEvent, Key, Program, Proxy};
-pub use theme::{Glyph, Space, TextRole, Theme};
+pub use theme::{Color, Glyph, Space, TextRole, Theme};
