@@ -44,8 +44,8 @@ Without a device it prints `No supported devices found.`
 
 ### `omnigear get <SETTING>`
 
-Reads one setting: `dpi`, `dpi-xy`, `lift-off`, `polling-rate` or
-`battery`.
+Reads one setting: `dpi`, `dpi-xy`, `lift-off`, `polling-rate`, `lighting`,
+`brightness` or `battery`.
 
 ```text
 > omnigear get dpi
@@ -60,14 +60,19 @@ medium
 92%
 ```
 
-A charging battery shows as `92%, charging`.
+A charging battery shows as `92%, charging`. Write-only settings (such as
+lighting and brightness on the Apex Pro) cannot be read back from the
+hardware and exit with code 1 (`this device cannot report its lighting`).
 
 ### `omnigear set <SETTING> <VALUE>`
 
 Changes one setting. The value is checked before anything is sent: DPI
 must be in the mouse's range and on its step, the polling rate must be one
 the connection in use offers, lift-off is `low`, `medium` or `high`
-(lower case; `Low` is refused).
+(lower case; `Low` is refused), lighting is `onboard` or a 6-digit hex
+color like `00aaff` (a leading `#` also works when quoted in PowerShell,
+and a static color may be followed by a brightness percentage `0` to `100`),
+and brightness is `0` to `100` on devices with separate hardware brightness.
 
 ```text
 > omnigear set dpi 1600
@@ -78,7 +83,18 @@ DPI (X/Y) set to X 1600 DPI, Y 800 DPI
 lift-off distance set to low
 > omnigear set polling-rate 2000
 polling rate set to 2000 Hz
+> omnigear set lighting 00aaff
+lighting set to #00aaff
+> omnigear set lighting 00aaff 80
+lighting set to #00aaff at 80%
+> omnigear set lighting onboard
+lighting set to onboard
 ```
+
+No supported device has separate hardware brightness today. On the Gen 1
+Apex Pro, where brightness scales static RGB colors in software,
+`omnigear set brightness 80` exits with code 1 and asks you to pass color
+and brightness together with `omnigear set lighting rrggbb <percent>`.
 
 The mouse does not store these values: it is switched to host mode
 (see [protocols/logitech.md](protocols/logitech.md), "Decisions"), so
@@ -164,7 +180,9 @@ Errors go to stderr, starting with `error:`.
 | `timed out` | the device did not answer within one second | run it again; check the connection |
 | `invalid value for DPI: ...` | the value is outside the mouse's range or off its step | use a value the message names |
 | `invalid value for polling rate: ... is not offered on this connection` | the receiver and the cable offer different rates | pick a listed rate |
-| `setting not supported by this device: ...` | the mouse cannot change this setting | - |
+| `setting not supported by this device: ...` | the device cannot change this setting | - |
+| `this device cannot report its ...` | the setting is write-only on this hardware | change it with `omnigear set` instead |
+| `this device has no separate hardware brightness; ...` | brightness only scales a static color in software on this hardware | pass color and brightness together with `omnigear set lighting rrggbb <percent>` |
 | `protocol error: ...` | the device refused the request; the message names the feature and the error code | report it with the message |
 
 **G HUB running**: the commands still work, but G HUB talks to the same

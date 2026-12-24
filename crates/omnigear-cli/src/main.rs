@@ -10,7 +10,10 @@
 use std::fmt;
 use std::process::ExitCode;
 
-use omnigear_core::{Battery, Connection, Device, Dpi, LiftOff, PollingRate, Setting, SettingKind};
+use omnigear_core::{
+    Battery, Brightness, Connection, Device, Dpi, LiftOff, Lighting, PollingRate, RgbColor,
+    Setting, SettingKind,
+};
 use omnigear_devices::connected_devices;
 
 #[cfg(windows)]
@@ -28,11 +31,13 @@ COMMANDS:
     list            List supported devices that are connected, with their
                     connection and battery
     get <SETTING>   Read a setting of the first device that supports it:
-                    dpi, dpi-xy, lift-off, polling-rate or battery
+                    dpi, dpi-xy, lift-off, polling-rate, lighting, brightness
+                    or battery
     set <SETTING> <VALUE>
                     Change a setting of the first device that supports it:
                     set dpi 1600, set dpi-xy 1600 800, set lift-off low,
-                    set polling-rate 2000 (lift-off takes low, medium or
+                    set polling-rate 2000, set lighting 00aaff [80],
+                    set lighting onboard (lift-off takes low, medium or
                     high, in lower case)
     hid list        List HID interfaces (developer tool, Windows only)
     hid caps <VID:PID> <USAGE_PAGE[:USAGE]>
@@ -47,7 +52,7 @@ OPTIONS:
     -V, --version   Print the version";
 
 /// The settings `get` and `set` know, as typed on the command line.
-const SETTING_NAMES: &str = "dpi, dpi-xy, lift-off, polling-rate or battery";
+const SETTING_NAMES: &str = "dpi, dpi-xy, lift-off, polling-rate, lighting, brightness or battery";
 
 /// Errors the CLI reports to the user.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,6 +99,18 @@ enum Query {
     Setting(SettingKind),
     /// The battery level.
     Battery,
+}
+
+/// What `set` applies to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetRequest {
+    /// One standalone setting.
+    One(Setting),
+    /// A static RGB color together with a brightness percentage.
+    LightingWithBrightness {
+        color: RgbColor,
+        brightness: Brightness,
+    },
 }
 
 /// The devices a command works on.
@@ -179,33 +196,57 @@ fn parse_get(args: &[String]) -> Result<Query, CliError> {
         "dpi-xy" => Ok(Query::Setting(SettingKind::DpiXy)),
         "lift-off" => Ok(Query::Setting(SettingKind::LiftOff)),
         "polling-rate" => Ok(Query::Setting(SettingKind::PollingRate)),
+        "lighting" => Ok(Query::Setting(SettingKind::Lighting)),
+        "brightness" => Ok(Query::Setting(SettingKind::Brightness)),
         "battery" => Ok(Query::Battery),
         other => Err(unknown_setting(other)),
     }
 }
 
-/// Parses the words after `set` into the setting to apply.
+/// Parses the words after `set` into the request to apply.
 ///
 /// Values are checked here as far as every device agrees (a DPI in
 /// 50..=50000, a known rate); the device checks its own limits.
-fn parse_set(args: &[String]) -> Result<Setting, CliError> {
+fn parse_set(args: &[String]) -> Result<SetRequest, CliError> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let setting = match words.as_slice() {
-        ["dpi", value] => Setting::Dpi(Dpi::new(parse_number("dpi", value)?)?),
-        ["dpi-xy", x, y] => Setting::DpiXy {
+    let request = match words.as_slice() {
+        ["dpi", value] => SetRequest::One(Setting::Dpi(Dpi::new(parse_number("dpi", value)?)?)),
+        ["dpi-xy", x, y] => SetRequest::One(Setting::DpiXy {
             x: Dpi::new(parse_number("dpi-xy", x)?)?,
             y: Dpi::new(parse_number("dpi-xy", y)?)?,
-        },
-        ["lift-off", value] => Setting::LiftOff(value.parse::<LiftOff>()?),
-        ["polling-rate", value] => {
-            Setting::PollingRate(PollingRate::from_hz(parse_number("polling-rate", value)?)?)
+        }),
+        ["lift-off", value] => SetRequest::One(Setting::LiftOff(value.parse::<LiftOff>()?)),
+        ["polling-rate", value] => SetRequest::One(Setting::PollingRate(PollingRate::from_hz(
+            parse_number("polling-rate", value)?,
+        )?)),
+        ["lighting", value] => SetRequest::One(Setting::Lighting(value.parse::<Lighting>()?)),
+        ["lighting", color, brightness] => {
+            if *color == "onboard" {
+                return Err(CliError::Usage(
+                    "onboard lighting does not take a brightness".to_owned(),
+                ));
+            }
+            SetRequest::LightingWithBrightness {
+                color: color.parse::<RgbColor>()?,
+                brightness: parse_brightness(brightness)?,
+            }
         }
+        ["brightness", value] => SetRequest::One(Setting::Brightness(parse_brightness(value)?)),
         ["dpi-xy", ..] => {
             return Err(CliError::Usage(
                 "dpi-xy needs two values: X and Y, like `set dpi-xy 1600 800`".to_owned(),
             ));
         }
-        [name @ ("dpi" | "lift-off" | "polling-rate"), ..] => {
+        ["lighting", ..] => {
+            return Err(CliError::Usage(
+                "lighting takes a color (rrggbb), optional brightness (0-100), or onboard"
+                    .to_owned(),
+            ));
+        }
+        [
+            name @ ("dpi" | "lift-off" | "polling-rate" | "brightness"),
+            ..,
+        ] => {
             return Err(CliError::Usage(format!("{name} needs exactly one value")));
         }
         [other, ..] => return Err(unknown_setting(other)),
@@ -215,7 +256,17 @@ fn parse_set(args: &[String]) -> Result<Setting, CliError> {
             ));
         }
     };
-    Ok(setting)
+    Ok(request)
+}
+
+/// Parses a brightness percentage (`0..=100`).
+fn parse_brightness(value: &str) -> Result<Brightness, CliError> {
+    let raw = parse_number("brightness", value)?;
+    let percent = u8::try_from(raw).map_err(|_| omnigear_core::Error::InvalidValue {
+        setting: SettingKind::Brightness,
+        reason: format!("{raw} is outside {}..={}", Brightness::MIN, Brightness::MAX),
+    })?;
+    Ok(Brightness::new(percent)?)
 }
 
 /// Builds the error for a setting name `get` and `set` do not know.
@@ -281,14 +332,43 @@ fn get(query: Query, devices: &mut Devices) -> Result<String, CliError> {
     }
 }
 
-/// Applies `setting` to the first device that supports it.
-fn set(setting: Setting, devices: &mut Devices) -> Result<String, CliError> {
-    device_for_setting(devices, setting.kind())?.apply(setting)?;
-    Ok(format!(
-        "{} set to {}",
-        setting.kind(),
-        format_setting(setting)
-    ))
+/// Applies `request` to the first device that supports it.
+fn set(request: SetRequest, devices: &mut Devices) -> Result<String, CliError> {
+    match request {
+        SetRequest::One(Setting::Brightness(brightness)) => {
+            let device = device_for_setting(devices, SettingKind::Brightness)?;
+            let caps = device.capabilities()?;
+            if caps
+                .lighting
+                .is_some_and(|lighting| !lighting.brightness.is_independent())
+            {
+                return Err(CliError::Failed(
+                    "this device has no separate hardware brightness; set color and brightness \
+                     together with `omnigear set lighting rrggbb <percent>`"
+                        .to_owned(),
+                ));
+            }
+            device.apply(Setting::Brightness(brightness))?;
+            Ok(format!("{} set to {brightness}", SettingKind::Brightness))
+        }
+        SetRequest::One(setting) => {
+            device_for_setting(devices, setting.kind())?.apply(setting)?;
+            Ok(format!(
+                "{} set to {}",
+                setting.kind(),
+                format_setting(setting)
+            ))
+        }
+        SetRequest::LightingWithBrightness { color, brightness } => {
+            let device = device_for_setting(devices, SettingKind::Lighting)?;
+            device.apply(Setting::Brightness(brightness))?;
+            device.apply(Setting::Lighting(Lighting::Static(color)))?;
+            Ok(format!(
+                "{} set to {color} at {brightness}",
+                SettingKind::Lighting
+            ))
+        }
+    }
 }
 
 /// Returns the first device that supports `kind`.
@@ -578,7 +658,10 @@ mod tests {
     fn set_dpi_parses_value() {
         let setting = parse_set(&words("dpi 1600"));
 
-        assert_eq!(setting, Ok(Setting::Dpi(Dpi::new(1600).unwrap())));
+        assert_eq!(
+            setting,
+            Ok(SetRequest::One(Setting::Dpi(Dpi::new(1600).unwrap())))
+        );
     }
 
     #[test]
@@ -589,10 +672,10 @@ mod tests {
         assert!(matches!(one, Err(CliError::Usage(_))));
         assert_eq!(
             two,
-            Ok(Setting::DpiXy {
+            Ok(SetRequest::One(Setting::DpiXy {
                 x: Dpi::new(1600).unwrap(),
                 y: Dpi::new(800).unwrap()
-            })
+            }))
         );
     }
 
@@ -602,7 +685,7 @@ mod tests {
         let low = parse_set(&words("lift-off low"));
 
         assert!(matches!(unknown, Err(CliError::Usage(_))));
-        assert_eq!(low, Ok(Setting::LiftOff(LiftOff::Low)));
+        assert_eq!(low, Ok(SetRequest::One(Setting::LiftOff(LiftOff::Low))));
     }
 
     #[test]
@@ -610,7 +693,10 @@ mod tests {
         let rate = parse_set(&words("polling-rate 2000"));
         let unknown = parse_set(&words("polling-rate 300"));
 
-        assert_eq!(rate, Ok(Setting::PollingRate(PollingRate::Hz2000)));
+        assert_eq!(
+            rate,
+            Ok(SetRequest::One(Setting::PollingRate(PollingRate::Hz2000)))
+        );
         assert!(matches!(unknown, Err(CliError::Usage(_))));
     }
 
@@ -636,7 +722,15 @@ mod tests {
 
     #[test]
     fn get_parses_every_setting_name() {
-        let names = ["dpi", "dpi-xy", "lift-off", "polling-rate", "battery"];
+        let names = [
+            "dpi",
+            "dpi-xy",
+            "lift-off",
+            "polling-rate",
+            "lighting",
+            "brightness",
+            "battery",
+        ];
 
         let queries: Vec<_> = names.map(|name| parse_get(&words(name)).unwrap()).into();
 
@@ -647,8 +741,196 @@ mod tests {
                 Query::Setting(SettingKind::DpiXy),
                 Query::Setting(SettingKind::LiftOff),
                 Query::Setting(SettingKind::PollingRate),
+                Query::Setting(SettingKind::Lighting),
+                Query::Setting(SettingKind::Brightness),
                 Query::Battery,
             ]
+        );
+    }
+
+    #[test]
+    fn set_lighting_and_brightness_parse_valid_and_reject_invalid_values() {
+        assert_eq!(
+            parse_set(&words("lighting onboard")),
+            Ok(SetRequest::One(Setting::Lighting(Lighting::Onboard)))
+        );
+        assert_eq!(
+            parse_set(&words("lighting 00aaff")),
+            Ok(SetRequest::One(Setting::Lighting(Lighting::Static(
+                RgbColor::new(0x00, 0xAA, 0xFF)
+            ))))
+        );
+        assert_eq!(
+            parse_set(&words("lighting #00aaff")),
+            Ok(SetRequest::One(Setting::Lighting(Lighting::Static(
+                RgbColor::new(0x00, 0xAA, 0xFF)
+            ))))
+        );
+        assert_eq!(
+            parse_set(&words("lighting 00aaff 80")),
+            Ok(SetRequest::LightingWithBrightness {
+                color: RgbColor::new(0x00, 0xAA, 0xFF),
+                brightness: Brightness::new(80).unwrap(),
+            })
+        );
+        assert_eq!(
+            parse_set(&words("brightness 80")),
+            Ok(SetRequest::One(Setting::Brightness(
+                Brightness::new(80).unwrap()
+            )))
+        );
+        for bad in [
+            "lighting",
+            "lighting rainbow",
+            "lighting onboard 80",
+            "lighting #00aaff 101",
+            "lighting #00aaff 80 extra",
+            "brightness",
+            "brightness 101",
+            "brightness 300",
+            "brightness dim",
+        ] {
+            assert!(
+                matches!(parse_set(&words(bad)), Err(CliError::Usage(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// A write-only lighting keyboard whose `read()` returns `Ok(None)`.
+    struct WriteOnlyKeyboard {
+        info: DeviceInfo,
+        independent_brightness: bool,
+        applied: std::sync::Arc<std::sync::Mutex<Vec<Setting>>>,
+    }
+
+    impl WriteOnlyKeyboard {
+        fn pair(
+            independent_brightness: bool,
+        ) -> (
+            impl FnOnce() -> Devices,
+            std::sync::Arc<std::sync::Mutex<Vec<Setting>>>,
+        ) {
+            let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = std::sync::Arc::clone(&applied);
+            let discover = move || -> Devices {
+                vec![Box::new(Self {
+                    info: DeviceInfo {
+                        vendor_id: 0x1038,
+                        product_id: 0x1610,
+                        name: "Apex Pro".to_owned(),
+                        kind: DeviceKind::Keyboard,
+                    },
+                    independent_brightness,
+                    applied,
+                })]
+            };
+            (discover, log)
+        }
+    }
+
+    impl Device for WriteOnlyKeyboard {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn supported_settings(&self) -> &[SettingKind] {
+            &[SettingKind::Brightness, SettingKind::Lighting]
+        }
+
+        fn apply(&mut self, setting: Setting) -> omnigear_core::Result<()> {
+            self.applied.lock().unwrap().push(setting);
+            Ok(())
+        }
+
+        fn connection(&self) -> Connection {
+            Connection::Wired
+        }
+
+        fn capabilities(&mut self) -> omnigear_core::Result<Capabilities> {
+            Ok(Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                lift_off: false,
+                dpi_xy: false,
+                battery: false,
+                oled: None,
+                lighting: Some(omnigear_core::LightingCapabilities {
+                    static_color: true,
+                    onboard: true,
+                    brightness: if self.independent_brightness {
+                        omnigear_core::BrightnessControl::Independent
+                    } else {
+                        omnigear_core::BrightnessControl::StaticColorOnly
+                    },
+                }),
+            })
+        }
+
+        fn read(&mut self, kind: SettingKind) -> omnigear_core::Result<Option<Setting>> {
+            match kind {
+                SettingKind::Lighting | SettingKind::Brightness => Ok(None),
+                other => Err(omnigear_core::Error::UnsupportedSetting(other)),
+            }
+        }
+
+        fn battery(&mut self) -> omnigear_core::Result<Option<Battery>> {
+            Ok(None)
+        }
+
+        fn poll_event(&mut self, _timeout: Duration) -> omnigear_core::Result<Option<DeviceEvent>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn run_get_and_set_on_write_only_lighting_keyboard() {
+        let (discover, _) = WriteOnlyKeyboard::pair(false);
+        assert_eq!(
+            run(["get", "lighting"], discover),
+            Err(CliError::Failed(
+                "this device cannot report its lighting".to_owned()
+            ))
+        );
+
+        let (discover, log) = WriteOnlyKeyboard::pair(false);
+        assert_eq!(
+            run(["set", "lighting", "00aaff"], discover),
+            Ok("lighting set to #00aaff".to_owned())
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![Setting::Lighting(Lighting::Static(RgbColor::new(
+                0x00, 0xAA, 0xFF
+            )))]
+        );
+
+        let (discover, log) = WriteOnlyKeyboard::pair(false);
+        assert_eq!(
+            run(["set", "lighting", "00aaff", "80"], discover),
+            Ok("lighting set to #00aaff at 80%".to_owned())
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                Setting::Brightness(Brightness::new(80).unwrap()),
+                Setting::Lighting(Lighting::Static(RgbColor::new(0x00, 0xAA, 0xFF))),
+            ]
+        );
+
+        let (discover, log) = WriteOnlyKeyboard::pair(false);
+        let err = run(["set", "brightness", "80"], discover).unwrap_err();
+        assert!(matches!(err, CliError::Failed(ref msg) if msg.contains("set lighting rrggbb")));
+        assert!(log.lock().unwrap().is_empty());
+
+        let (discover, log) = WriteOnlyKeyboard::pair(true);
+        assert_eq!(
+            run(["set", "brightness", "80"], discover),
+            Ok("brightness set to 80%".to_owned())
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![Setting::Brightness(Brightness::new(80).unwrap())]
         );
     }
 
