@@ -86,7 +86,7 @@ pub struct Strings {
     pub g_hub_running: &'static str,
     /// Warning shown while SteelSeries GG runs (SteelSeries GG is a product
     /// name): "SteelSeries GG is running. MyGearPanel still works, but
-    /// SteelSeries GG may overwrite the OLED display."
+    /// SteelSeries GG may overwrite lighting and the OLED display."
     pub steelseries_gg_running: &'static str,
     /// Button that hides a message about a failure: "Dismiss".
     pub dismiss: &'static str,
@@ -266,6 +266,8 @@ pub struct Strings {
     pub tray_more: fn(usize) -> String,
     /// Title of the low-battery notification: "Low battery".
     pub low_battery_title: &'static str,
+    /// Tab label for a device's OLED display: "OLED".
+    pub oled: &'static str,
     /// Title of the OLED card on a keyboard page: "OLED display".
     pub oled_display: &'static str,
     /// Switch that turns live stats on the keyboard's OLED display on or off:
@@ -290,4 +292,26 @@ pub struct Strings {
     /// "Clock refreshes once a minute, battery follows events, updates pause
     /// while locked or asleep, and turning it off clears the display to black."
     pub oled_stay_light_hint: &'static str,
+    /// Title of the lighting card on a keyboard page: "Lighting".
+    pub lighting: &'static str,
+    /// Lighting mode that leaves the keyboard's own profile untouched:
+    /// "Onboard".
+    pub lighting_onboard: &'static str,
+    /// Lighting mode that sets one solid RGB color across the keyboard:
+    /// "Static color".
+    pub lighting_static: &'static str,
+    /// Caption above the preset color swatches: "Preset colors".
+    pub lighting_presets: &'static str,
+    /// Caption above the brightness slider: "Brightness".
+    pub lighting_brightness: &'static str,
+    /// Caption above the red RGB channel slider: "Red".
+    pub lighting_red: &'static str,
+    /// Caption above the green RGB channel slider: "Green".
+    pub lighting_green: &'static str,
+    /// Caption above the blue RGB channel slider: "Blue".
+    pub lighting_blue: &'static str,
+    /// Hint under the keyboard lighting controls: "Onboard leaves the
+    /// keyboard's own lighting profile untouched. Brightness scales the static
+    /// color."
+    pub lighting_hint: &'static str,
 }

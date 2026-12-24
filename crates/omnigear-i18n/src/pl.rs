@@ -35,7 +35,7 @@ pub(crate) const PL: Strings = Strings {
     g_hub_running: "Logitech G HUB jest uruchomiony. MyGearPanel nadal działa, ale G HUB może \
                     nadpisać te wartości.",
     steelseries_gg_running: "SteelSeries GG jest uruchomiony. MyGearPanel nadal działa, ale \
-                             SteelSeries GG może nadpisywać ekran OLED.",
+                             SteelSeries GG może nadpisywać podświetlenie i ekran OLED.",
     dismiss: "Zamknij",
     setting_dpi: "czułość",
     setting_dpi_xy: "czułość X/Y",
@@ -108,6 +108,7 @@ pub(crate) const PL: Strings = Strings {
     tray_exit: "Zakończ",
     tray_more,
     low_battery_title: "Niski poziom baterii",
+    oled: "OLED",
     oled_display: "Ekran OLED",
     oled_live_stats: "Pokazuj statystyki na ekranie OLED",
     oled_refresh_interval: "Częstotliwość odświeżania",
@@ -120,6 +121,16 @@ pub(crate) const PL: Strings = Strings {
     oled_stay_light_hint: "Zegar odświeża się raz na minutę, bateria reaguje na zdarzenia, \
                            aktualizacje zatrzymują się podczas blokady lub uśpienia, a wyłączenie \
                            czyści ekran do czerni.",
+    lighting: "Podświetlenie",
+    lighting_onboard: "Wbudowane",
+    lighting_static: "Stały kolor",
+    lighting_presets: "Gotowe kolory",
+    lighting_brightness: "Jasność",
+    lighting_red: "Czerwony",
+    lighting_green: "Zielony",
+    lighting_blue: "Niebieski",
+    lighting_hint: "Tryb wbudowany nie zmienia profilu podświetlenia klawiatury. Jasność skaluje \
+                    stały kolor.",
 };
 
 fn tray_more(count: usize) -> String {

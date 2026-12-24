@@ -5,12 +5,16 @@
 //! settings again on every connect: at start, when a device reports
 //! [`DeviceEvent::Connected`] (wake up, power on, back in range), when a
 //! rescan finds a device again (cable plugged in or out) and when G HUB
-//! stops. The first time a device is seen it has no saved settings: its
-//! current values are read and saved, and nothing is sent. The Logitech
-//! driver reads them after it switched the mouse to host mode, so a mouse
-//! first seen in onboard mode may give the host-mode values rather than
-//! those of its active onboard profile (`docs/protocols/logitech.md`,
-//! "Decisions").
+//! stops. When SteelSeries GG stops, the worker sends the saved settings
+//! again and redraws the OLED display on connected SteelSeries devices. On
+//! unlock or wake from sleep (`Command::SetSessionPaused(false)`), the worker
+//! redraws OLED displays and sends saved settings again to connected devices
+//! with lighting, in case volatile lighting RAM was reset while asleep. The
+//! first time a device is seen it has no saved settings: its current values
+//! are read and saved, and nothing is sent. The Logitech driver reads them
+//! after it switched the mouse to host mode, so a mouse first seen in onboard
+//! mode may give the host-mode values rather than those of its active onboard
+//! profile (`docs/protocols/logitech.md`, "Decisions").
 //!
 //! The settings file is written [`SAVE_DELAY`] after the last change and
 //! when the worker stops, so a dragged slider costs one write.
@@ -132,7 +136,8 @@ pub enum Command {
     /// Update the live OLED display configuration of a device.
     SetOled(DeviceKey, OledConfig),
     /// Pause (`true`) or resume (`false`) OLED updates while the desktop is
-    /// locked or the computer is asleep.
+    /// locked or the computer is asleep; resuming also re-applies saved
+    /// settings to connected devices with lighting.
     SetSessionPaused(bool),
     /// The window was shown: look for vendor apps, so the page tells whether
     /// they run, and list the devices again if there is none or one is not
@@ -994,11 +999,16 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                         self.last_telemetry = WorkerTelemetrySample::default();
                         self.environment.release_telemetry();
                     } else {
-                        for slot in &mut self.slots {
-                            if slot.capabilities.oled.is_some() {
-                                slot.oled_last_frame = None;
-                                slot.oled_cpu_warmup = true;
-                                slot.oled_dirty = OledDirty::Full;
+                        for index in 0..self.slots.len() {
+                            if self.slots[index].capabilities.oled.is_some() {
+                                self.slots[index].oled_last_frame = None;
+                                self.slots[index].oled_cpu_warmup = true;
+                                self.slots[index].oled_dirty = OledDirty::Full;
+                            }
+                            if self.slots[index].connected
+                                && self.slots[index].capabilities.lighting.is_some()
+                            {
+                                self.sync(index);
                             }
                         }
                     }
@@ -1229,7 +1239,8 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
 
     /// Looks for supported vendor apps and watches them while they run; when
     /// Logitech G HUB stops, Logitech devices are opened again to re-enter
-    /// host mode and re-apply settings.
+    /// host mode and re-apply settings; when SteelSeries GG stops, connected
+    /// SteelSeries devices re-apply saved settings and redraw their OLED.
     fn check_vendor_apps(&mut self, now: Instant) {
         let was_running: Vec<VendorApp> = self
             .vendor_app_watches
@@ -1252,10 +1263,15 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             && !running.contains(&VendorApp::SteelSeriesGg);
         if gg_stopped {
             let steelseries_vid = VendorApp::SteelSeriesGg.vendor_id();
-            for slot in &mut self.slots {
-                if slot.info.vendor_id == steelseries_vid && slot.capabilities.oled.is_some() {
-                    slot.oled_last_frame = None;
-                    slot.oled_dirty = OledDirty::Full;
+            for index in 0..self.slots.len() {
+                if self.slots[index].info.vendor_id == steelseries_vid {
+                    if self.slots[index].capabilities.oled.is_some() {
+                        self.slots[index].oled_last_frame = None;
+                        self.slots[index].oled_dirty = OledDirty::Full;
+                    }
+                    if self.slots[index].connected {
+                        self.sync(index);
+                    }
                 }
             }
         }
@@ -2309,6 +2325,9 @@ mod tests {
     /// The handle the fake G HUB watch returns.
     const G_HUB_HANDLE: WaitHandle = WaitHandle(100);
 
+    /// The handle the fake SteelSeries GG watch returns.
+    const STEELSERIES_GG_HANDLE: WaitHandle = WaitHandle(102);
+
     /// The handle the fake arrival watch returns.
     const ARRIVAL_HANDLE: WaitHandle = WaitHandle(101);
 
@@ -2440,6 +2459,9 @@ mod tests {
         found: Found,
         /// Whether G HUB runs; `watch_vendor_apps` then returns [`G_HUB_HANDLE`].
         g_hub: Arc<AtomicBool>,
+        /// Whether SteelSeries GG runs; `watch_vendor_apps` then returns
+        /// [`STEELSERIES_GG_HANDLE`].
+        steelseries_gg: Arc<AtomicBool>,
         /// How often G HUB was looked for.
         g_hub_checks: Arc<AtomicUsize>,
         /// Handles that are signalled: a `wait` on one of them returns its
@@ -2502,11 +2524,14 @@ mod tests {
 
         fn watch_vendor_apps(&mut self) -> Vec<(VendorApp, WaitHandle)> {
             self.g_hub_checks.fetch_add(1, Ordering::SeqCst);
-            self.g_hub
-                .load(Ordering::SeqCst)
-                .then_some((VendorApp::LogitechGHub, G_HUB_HANDLE))
-                .into_iter()
-                .collect()
+            let mut watches = Vec::new();
+            if self.g_hub.load(Ordering::SeqCst) {
+                watches.push((VendorApp::LogitechGHub, G_HUB_HANDLE));
+            }
+            if self.steelseries_gg.load(Ordering::SeqCst) {
+                watches.push((VendorApp::SteelSeriesGg, STEELSERIES_GG_HANDLE));
+            }
+            watches
         }
 
         fn arrival_handle(&mut self) -> Option<WaitHandle> {
@@ -2577,6 +2602,7 @@ mod tests {
         worker: TestWorker,
         found: Found,
         g_hub: Arc<AtomicBool>,
+        steelseries_gg: Arc<AtomicBool>,
         g_hub_checks: Arc<AtomicUsize>,
         signalled: Arc<Mutex<Vec<WaitHandle>>>,
         scans: Arc<AtomicUsize>,
@@ -2602,6 +2628,7 @@ mod tests {
             };
             let found = Arc::clone(&environment.found);
             let g_hub = Arc::clone(&environment.g_hub);
+            let steelseries_gg = Arc::clone(&environment.steelseries_gg);
             let g_hub_checks = Arc::clone(&environment.g_hub_checks);
             let signalled = Arc::clone(&environment.signalled);
             let scans = Arc::clone(&environment.scans);
@@ -2624,6 +2651,7 @@ mod tests {
                 worker: Worker::new(environment, send, store, Some(path.to_owned())),
                 found,
                 g_hub,
+                steelseries_gg,
                 g_hub_checks,
                 signalled,
                 scans,
@@ -2668,6 +2696,12 @@ mod tests {
         fn g_hub_exits(&self) {
             self.g_hub.store(false, Ordering::SeqCst);
             *self.signalled.lock().unwrap() = vec![G_HUB_HANDLE];
+        }
+
+        /// Makes the running SteelSeries GG exit: its watch handle is signalled.
+        fn steelseries_gg_exits(&self) {
+            self.steelseries_gg.store(false, Ordering::SeqCst);
+            *self.signalled.lock().unwrap() = vec![STEELSERIES_GG_HANDLE];
         }
 
         fn g_hub_checks(&self) -> usize {
@@ -5689,5 +5723,85 @@ mod tests {
         harness.worker.start(harness.start);
 
         assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
+    }
+
+    #[test]
+    fn steelseries_gg_exit_reapplies_saved_lighting_settings() {
+        let dir = TempDir::new("steelseries-gg-exit-sync");
+        let mut store = SettingsStore::default();
+        let brightness = Setting::Brightness(omnigear_core::Brightness::new(60).unwrap());
+        let lighting = Setting::Lighting(Lighting::Static(omnigear_core::RgbColor::new(
+            0xFF, 0x33, 0x00,
+        )));
+        store.set(OLED_KEY, brightness, None);
+        store.set(OLED_KEY, lighting, None);
+        let mut harness = Harness::new(&dir.file(), store);
+        harness.steelseries_gg.store(true, Ordering::SeqCst);
+        let (keyboard, applied) = WriteOnlyLightingKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+
+        harness.worker.start(harness.start);
+        assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
+        applied.lock().unwrap().clear();
+
+        harness.steelseries_gg_exits();
+        harness.turn_at(Duration::from_secs(1));
+        harness.turn_at(Duration::from_secs(1));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
+    }
+
+    #[test]
+    fn session_resume_reapplies_saved_lighting_and_leaves_unsaved_untouched() {
+        let dir = TempDir::new("session-resume-lighting");
+        let mut store = SettingsStore::default();
+        let brightness = Setting::Brightness(omnigear_core::Brightness::new(75).unwrap());
+        let lighting = Setting::Lighting(Lighting::Static(omnigear_core::RgbColor::new(
+            0x00, 0xAA, 0xFF,
+        )));
+        store.set(OLED_KEY, brightness, None);
+        store.set(OLED_KEY, lighting, None);
+        let mut harness = Harness::new(&dir.file(), store);
+        let (keyboard, applied) = WriteOnlyLightingKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+
+        harness.worker.start(harness.start);
+        assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
+        applied.lock().unwrap().clear();
+
+        harness
+            .commands
+            .send(Command::SetSessionPaused(true))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert!(applied.lock().unwrap().is_empty());
+
+        harness
+            .commands
+            .send(Command::SetSessionPaused(false))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+
+        assert_eq!(harness.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(*applied.lock().unwrap(), vec![brightness, lighting]);
+
+        // Without saved lighting, resuming leaves the keyboard untouched.
+        let fresh_dir = TempDir::new("session-resume-lighting-fresh");
+        let mut fresh = Harness::new(&fresh_dir.file(), SettingsStore::default());
+        let (fresh_keyboard, fresh_applied) = WriteOnlyLightingKeyboard::boxed();
+        fresh.will_find(vec![fresh_keyboard]);
+        fresh.worker.start(fresh.start);
+        fresh
+            .commands
+            .send(Command::SetSessionPaused(true))
+            .unwrap();
+        fresh.turn_at(Duration::from_secs(1));
+        fresh
+            .commands
+            .send(Command::SetSessionPaused(false))
+            .unwrap();
+        fresh.turn_at(Duration::from_secs(2));
+        assert!(fresh_applied.lock().unwrap().is_empty());
     }
 }

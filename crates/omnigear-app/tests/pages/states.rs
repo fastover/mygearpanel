@@ -13,7 +13,8 @@ use omnigear_app::sample::{SampleState, devices_in, sample_mouse};
 use omnigear_app::settings_store::DeviceKey;
 use omnigear_app::updates::{UpdateResult, UpdateStatus};
 use omnigear_core::{
-    Battery, Capabilities, Connection, DeviceInfo, DeviceKind, OledSpec, SettingKind,
+    Battery, Brightness, BrightnessControl, Capabilities, Connection, DeviceInfo, DeviceKind,
+    Lighting, LightingCapabilities, OledSpec, RgbColor, Setting, SettingKind,
 };
 use omnigear_i18n::Language;
 
@@ -46,7 +47,6 @@ pub fn states(language: Language) -> Vec<State> {
         reason: FailureReason::TimedOut,
     });
     let g_hub = Msg::VendorAppsRunning(vec![VendorApp::LogitechGHub]);
-    let gg = Msg::VendorAppsRunning(vec![VendorApp::SteelSeriesGg]);
 
     [
         ("no-device", main(Vec::new(), Vec::new())),
@@ -94,25 +94,6 @@ pub fn states(language: Language) -> Vec<State> {
             main(vec![mouse()], vec![g_hub, failure]),
         ),
         (
-            "steelseries-gg",
-            main(vec![steelseries_keyboard()], vec![gg]),
-        ),
-        (
-            "keyboard-oled-off",
-            main(vec![steelseries_keyboard()], Vec::new()),
-        ),
-        (
-            "keyboard-oled-on",
-            main(
-                vec![steelseries_keyboard()],
-                vec![Msg::SetOledEnabled(steelseries_keyboard().key, true)],
-            ),
-        ),
-        (
-            "keyboard-not-connected",
-            main(vec![disconnected_keyboard()], Vec::new()),
-        ),
-        (
             "separate-xy",
             main(vec![mouse()], vec![Msg::SetSeparateXy(mouse().key, true)]),
         ),
@@ -125,9 +106,48 @@ pub fn states(language: Language) -> Vec<State> {
         ("gallery", model(Page::Gallery, language, [])),
     ]
     .into_iter()
+    .chain(keyboard_states(language))
     .chain(settings_states(language))
     .map(|(name, model)| State { name, model })
     .collect()
+}
+
+/// Returns the states of the keyboard page, by name.
+fn keyboard_states(language: Language) -> Vec<(&'static str, Model)> {
+    let keyboard = |view: DeviceView, msgs: Vec<Msg>| {
+        let msgs = std::iter::once(Msg::DevicesChanged(vec![view])).chain(msgs);
+        model(Page::Main, language, msgs)
+    };
+    let gg = Msg::VendorAppsRunning(vec![VendorApp::SteelSeriesGg]);
+    vec![
+        ("steelseries-gg", keyboard(steelseries_keyboard(), vec![gg])),
+        (
+            "keyboard-oled-off",
+            keyboard(steelseries_keyboard(), vec![Msg::SelectTab(1)]),
+        ),
+        (
+            "keyboard-oled-on",
+            keyboard(
+                steelseries_keyboard(),
+                vec![
+                    Msg::SelectTab(1),
+                    Msg::SetOledEnabled(steelseries_keyboard().key, true),
+                ],
+            ),
+        ),
+        (
+            "keyboard-lighting-static",
+            keyboard(steelseries_keyboard_static_lighting(), Vec::new()),
+        ),
+        (
+            "keyboard-not-connected",
+            keyboard(disconnected_keyboard(), Vec::new()),
+        ),
+        (
+            "keyboard-oled-not-connected",
+            keyboard(disconnected_keyboard(), vec![Msg::SelectTab(1)]),
+        ),
+    ]
 }
 
 /// Returns the sample mouse, connected and with every setting.
@@ -157,12 +177,26 @@ pub fn steelseries_keyboard() -> DeviceView {
                 width: 128,
                 height: 40,
             }),
-            lighting: None,
+            lighting: Some(LightingCapabilities {
+                static_color: true,
+                onboard: true,
+                brightness: BrightnessControl::StaticColorOnly,
+            }),
         },
-        supported: Vec::new(),
+        supported: vec![SettingKind::Brightness, SettingKind::Lighting],
         settings: Vec::new(),
         battery: None,
     }
+}
+
+/// Returns the sample SteelSeries Apex Pro keyboard with static lighting and 75% brightness.
+fn steelseries_keyboard_static_lighting() -> DeviceView {
+    let mut keyboard = steelseries_keyboard();
+    keyboard.settings = vec![
+        Setting::Brightness(Brightness::new(75).unwrap()),
+        Setting::Lighting(Lighting::Static(RgbColor::new(0x00, 0xCC, 0xFF))),
+    ];
+    keyboard
 }
 
 /// Returns the sample SteelSeries Apex Pro keyboard while not connected.

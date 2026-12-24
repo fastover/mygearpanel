@@ -33,8 +33,8 @@ pub(crate) const EN: Strings = Strings {
     rates_wired: "Rates of the cable connection",
     g_hub_running: "Logitech G HUB is running. MyGearPanel still works, but G HUB may overwrite \
                     these values.",
-    steelseries_gg_running: "SteelSeries GG is running. MyGearPanel still works, but SteelSeries GG \
-                             may overwrite the OLED display.",
+    steelseries_gg_running: "SteelSeries GG is running. MyGearPanel still works, but \
+                             SteelSeries GG may overwrite lighting and the OLED display.",
     dismiss: "Dismiss",
     setting_dpi: "sensitivity",
     setting_dpi_xy: "X/Y sensitivity",
@@ -106,6 +106,7 @@ pub(crate) const EN: Strings = Strings {
     tray_exit: "Exit",
     tray_more,
     low_battery_title: "Low battery",
+    oled: "OLED",
     oled_display: "OLED display",
     oled_live_stats: "Show live stats on OLED",
     oled_refresh_interval: "Refresh interval",
@@ -117,6 +118,16 @@ pub(crate) const EN: Strings = Strings {
     oled_metric_gpu_temp: "NVIDIA GPU temperature",
     oled_stay_light_hint: "Clock refreshes once a minute, battery follows events, updates pause \
                            while locked or asleep, and turning it off clears the display to black.",
+    lighting: "Lighting",
+    lighting_onboard: "Onboard",
+    lighting_static: "Static color",
+    lighting_presets: "Preset colors",
+    lighting_brightness: "Brightness",
+    lighting_red: "Red",
+    lighting_green: "Green",
+    lighting_blue: "Blue",
+    lighting_hint: "Onboard leaves the keyboard's own lighting profile untouched. Brightness \
+                    scales the static color.",
 };
 
 fn tray_more(count: usize) -> String {

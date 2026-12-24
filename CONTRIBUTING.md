@@ -54,7 +54,8 @@ crates/
     src/gallery.rs      the `--gallery` page: every widget with sample values
     src/devices.rs      the device worker: the thread that talks to devices
     src/mouse_page.rs   the settings of the selected mouse on the main page
-    src/keyboard_page.rs  the settings of the selected keyboard (OLED live stats)
+    src/keyboard_page.rs  the settings of the selected keyboard (Lighting and
+                        OLED tabs)
     src/oled.rs         128×40 monochrome OLED configuration and bitmap renderer
     src/sample.rs       sample devices in named states: screenshots and tests
     src/simulated.rs    simulated mice for the device worker (`--sample-devices`)
@@ -66,7 +67,7 @@ crates/
   omnigear-cli/         the `omnigear` binary (documented in docs/CLI.md)
   omnigear-<vendor>/    one driver crate per vendor protocol
                         (`omnigear-logitech`: HID++ 2.0;
-                        `omnigear-steelseries`: Apex OLED)
+                        `omnigear-steelseries`: Apex OLED and RGB lighting)
 assets/icon/            the app icon: SVG sources and the generated ICO and PNG
 assets/licenses/        license texts of crates that ship none
 assets/screenshots/     the screenshot in README.md
