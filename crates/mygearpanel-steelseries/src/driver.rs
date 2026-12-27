@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use mygearpanel_core::{
     Band, Battery, Brightness, Capabilities, Connection, Device, DeviceEvent, DeviceInfo,
-    Equalizer, EqualizerSpec, Error, HeadsetSetting, HeadsetSettingKind, KeyboardLayout, Lighting,
-    Result, Setting, SettingKind, Transport, WaitHandle,
+    Equalizer, EqualizerPresets, EqualizerSpec, Error, HeadsetSetting, HeadsetSettingKind,
+    KeyboardLayout, Lighting, Result, Setting, SettingKind, Transport, WaitHandle,
 };
 
 use crate::models::{KeyIdRange, Model};
@@ -573,11 +573,13 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                     equalizer: Equalizer::Game,
                     frequencies: HEADSET_EQ_FREQUENCIES,
                     max_gain: HEADSET_MAX_EQ_GAIN,
+                    presets: EqualizerPresets::Game(Vec::new()),
                 },
                 EqualizerSpec {
                     equalizer: Equalizer::Mic,
                     frequencies: HEADSET_EQ_FREQUENCIES,
                     max_gain: HEADSET_MAX_EQ_GAIN,
+                    presets: EqualizerPresets::Mic(Vec::new()),
                 },
             ],
         })

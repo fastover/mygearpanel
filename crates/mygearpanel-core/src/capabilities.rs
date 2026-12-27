@@ -1,7 +1,8 @@
 //! What a connected device can do, as it reports it.
 
 use crate::{
-    Dpi, Equalizer, Error, HeadsetSettingKind, PollingRate, Result, SettingKind, StoredEffects,
+    Dpi, Equalizer, Error, GamePreset, HeadsetSettingKind, MicPreset, PollingRate, Result,
+    SettingKind, StoredEffects,
 };
 
 /// A run of evenly spaced DPI values: `from`, `from + step`, ... up to `to`.
@@ -319,8 +320,17 @@ pub struct LightingCapabilities {
     pub stored: Option<StoredEffects>,
 }
 
-/// Band frequencies and gain range of one headset equalizer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Presets a headset equalizer offers, in the order shown on the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EqualizerPresets {
+    /// Presets for [`Equalizer::Game`].
+    Game(Vec<GamePreset>),
+    /// Presets for [`Equalizer::Mic`].
+    Mic(Vec<MicPreset>),
+}
+
+/// Band frequencies, gain range, and presets of one headset equalizer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqualizerSpec {
     /// Which equalizer this describes.
     pub equalizer: Equalizer,
@@ -329,6 +339,8 @@ pub struct EqualizerSpec {
     /// Maximum positive gain in tenths of a decibel (the minimum is
     /// `-max_gain`), like [`Gain::MAX`](crate::Gain::MAX).
     pub max_gain: i8,
+    /// Presets the headset offers for this equalizer, in display order.
+    pub presets: EqualizerPresets,
 }
 
 /// The limits of the settings a device supports, and what it has besides
@@ -364,12 +376,11 @@ impl Capabilities {
             .find_map(|&(setting, max)| (setting == kind).then_some(max))
     }
 
-    /// Returns the frequencies and gain limit of `equalizer`, if declared.
+    /// Returns the frequencies, gain limit, and presets of `equalizer`, if declared.
     #[must_use]
-    pub fn equalizer(&self, equalizer: Equalizer) -> Option<EqualizerSpec> {
+    pub fn equalizer(&self, equalizer: Equalizer) -> Option<&EqualizerSpec> {
         self.equalizers
             .iter()
-            .copied()
             .find(|spec| spec.equalizer == equalizer)
     }
 }

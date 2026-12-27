@@ -642,11 +642,23 @@ fn headset_with_settings() -> DeviceView {
             equalizer: Equalizer::Game,
             frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
             max_gain: STEALTH_MAX_GAIN,
+            presets: mygearpanel_core::EqualizerPresets::Game(vec![
+                GamePreset::Signature,
+                GamePreset::Bass,
+                GamePreset::BassAndTreble,
+                GamePreset::Vocal,
+            ]),
         },
         mygearpanel_core::EqualizerSpec {
             equalizer: Equalizer::Mic,
             frequencies: [100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300],
             max_gain: STEALTH_MAX_GAIN,
+            presets: mygearpanel_core::EqualizerPresets::Mic(vec![
+                MicPreset::Signature,
+                MicPreset::Full,
+                MicPreset::Clarity,
+                MicPreset::Smooth,
+            ]),
         },
     ];
     view.settings = settings
@@ -728,11 +740,13 @@ fn headset_simple(connection: Option<Connection>) -> DeviceView {
                     equalizer: Equalizer::Game,
                     frequencies: NOVA7_FREQUENCIES,
                     max_gain: NOVA7_MAX_GAIN,
+                    presets: mygearpanel_core::EqualizerPresets::Game(Vec::new()),
                 },
                 mygearpanel_core::EqualizerSpec {
                     equalizer: Equalizer::Mic,
                     frequencies: NOVA7_FREQUENCIES,
                     max_gain: NOVA7_MAX_GAIN,
+                    presets: mygearpanel_core::EqualizerPresets::Mic(Vec::new()),
                 },
             ],
         },

@@ -3012,6 +3012,30 @@ fn check(
                 reason: format!("{rate} is not offered on this connection"),
             });
         }
+        Setting::Headset(mygearpanel_core::HeadsetSetting::GamePreset(preset)) => {
+            if let Some(spec) = capabilities.equalizer(mygearpanel_core::Equalizer::Game)
+                && let mygearpanel_core::EqualizerPresets::Game(offered) = &spec.presets
+                && !offered.contains(&preset)
+            {
+                return Err(Error::InvalidValue {
+                    setting: kind,
+                    reason: format!("{preset:?} is not offered by this headset"),
+                });
+            }
+            return Ok(());
+        }
+        Setting::Headset(mygearpanel_core::HeadsetSetting::MicPreset(preset)) => {
+            if let Some(spec) = capabilities.equalizer(mygearpanel_core::Equalizer::Mic)
+                && let mygearpanel_core::EqualizerPresets::Mic(offered) = &spec.presets
+                && !offered.contains(&preset)
+            {
+                return Err(Error::InvalidValue {
+                    setting: kind,
+                    reason: format!("{preset:?} is not offered by this headset"),
+                });
+            }
+            return Ok(());
+        }
         Setting::Headset(mygearpanel_core::HeadsetSetting::EqualizerBand {
             equalizer,
             gain,
@@ -14970,6 +14994,10 @@ mod tests {
                 equalizer: mygearpanel_core::Equalizer::Game,
                 frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
                 max_gain: 90,
+                presets: mygearpanel_core::EqualizerPresets::Game(vec![
+                    mygearpanel_core::GamePreset::Signature,
+                    mygearpanel_core::GamePreset::Bass,
+                ]),
             }],
         };
         let too_high = Setting::Headset(HeadsetSetting::EqualizerBand {
@@ -15000,5 +15028,27 @@ mod tests {
             Err(Error::InvalidValue { setting, .. }) if setting == kind
         ));
         assert!(check(allowed, &capabilities, &[kind]).is_ok());
+
+        let preset_kind = SettingKind::Headset(HeadsetSettingKind::GamePreset);
+        assert!(matches!(
+            check(
+                Setting::Headset(HeadsetSetting::GamePreset(
+                    mygearpanel_core::GamePreset::Vocal
+                )),
+                &capabilities,
+                &[preset_kind],
+            ),
+            Err(Error::InvalidValue { setting, .. }) if setting == preset_kind
+        ));
+        assert!(
+            check(
+                Setting::Headset(HeadsetSetting::GamePreset(
+                    mygearpanel_core::GamePreset::Signature
+                )),
+                &capabilities,
+                &[preset_kind],
+            )
+            .is_ok()
+        );
     }
 }
