@@ -451,10 +451,13 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     /// and looks for them again once it stopped.
     fn leave_alone(&mut self, app: VendorApp, running: bool) {
         for index in 0..self.slots.len() {
-            let slot = &mut self.slots[index];
-            if slot.info.vendor_id != app.vendor_id() {
+            if self.slots[index].info.vendor_id != app.vendor_id() {
                 continue;
             }
+            if running {
+                self.save_device_changes(index);
+            }
+            let slot = &mut self.slots[index];
             slot.closed_for = running.then_some(app);
             slot.lost_since = Some(self.now);
             if running {

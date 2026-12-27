@@ -202,6 +202,10 @@ pub const LOG_LIMIT: u64 = 1024 * 1024;
 /// within this time are saved together.
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// How long after the last change pending settings are saved to a device's own
+/// memory ([`Device::save_changes`]); changes within this time are saved once.
+pub const DEVICE_SAVE_DELAY: Duration = Duration::from_secs(2);
+
 /// How long a keyboard may be away after a change of its polling rate until
 /// it counts as not connected; it takes about one second.
 const RESTART_TIME: Duration = Duration::from_secs(5);
@@ -367,6 +371,9 @@ pub enum FailedAction {
     /// Making a device that reconnected take its settings from the
     /// computer again (Logitech: host mode).
     TakeControl,
+    /// Saving pending changes to the device's own memory
+    /// ([`Device::save_changes`]).
+    Save,
 }
 
 /// Why a device did not take or give a value.
@@ -923,6 +930,12 @@ enum OledDirty {
     Full,
 }
 
+impl OledDirty {
+    const fn initial(ready: bool) -> Self {
+        if ready { Self::Full } else { Self::None }
+    }
+}
+
 /// A keyboard that restarts after a change of its polling rate.
 #[derive(Debug, Clone, Copy)]
 struct Restart {
@@ -1004,6 +1017,9 @@ struct Slot {
     is_on_taskbar: bool,
     /// When it is asked whether it woke up without a report.
     ask_if_awake_at: Option<Instant>,
+    /// When pending changes are saved to the device's own memory
+    /// ([`DEVICE_SAVE_DELAY`]); `None` while nothing waits.
+    device_save_due: Option<Instant>,
     /// What is known of another program that talks to it.
     company: Company,
     /// What it looks like, if it is a keyboard whose layout is known.
@@ -1472,6 +1488,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 self.save_now();
             }
         }
+        self.save_all_devices();
     }
 
     /// Takes the changes that were not sent yet and stores those their
@@ -1554,6 +1571,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         if self.save_due.is_some_and(|due| now >= due) {
             self.save_now();
         }
+        self.save_due_devices(now);
         self.ask_devices(vendor_apps_checked);
         self.ask_silent_if_awake();
         self.follow_batteries();
@@ -1622,6 +1640,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             .chain(self.slots.iter().map(|slot| slot.company.read_at))
             .chain(self.slots.iter().map(|slot| slot.look_at))
             .chain(self.slots.iter().map(|slot| slot.ask_if_awake_at))
+            .chain(self.slots.iter().map(|slot| slot.device_save_due))
             .chain(
                 self.slots
                     .iter()
@@ -1650,6 +1669,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.poll_events();
         }
         let before = mem::replace(&mut self.session_state, state);
+        if state == SessionState::Asleep && before != SessionState::Asleep {
+            self.save_all_devices();
+        }
         if before != state {
             // After a failure the unlock is a new chance.
             self.may_listen |= state.is_active();
@@ -1834,6 +1856,13 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     let connection = self.slots[index].connection;
                     self.remember(index, setting, connection);
                     self.schedule_save();
+                }
+                if self.slots[index]
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.has_unsaved_changes())
+                {
+                    self.slots[index].device_save_due = Some(self.now + DEVICE_SAVE_DELAY);
                 }
                 self.publish();
                 if keeps {
@@ -2370,6 +2399,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             look_at,
             is_on_taskbar: self.on_taskbar.contains(&key),
             ask_if_awake_at: None,
+            device_save_due: None,
             company: Company::default(),
             layout: device.keyboard_layout(),
             controlled: old
@@ -2381,11 +2411,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             oled_shift_due: None,
             oled_shift_step: 0,
             oled_cpu_warmup: true,
-            oled_dirty: if !waiting && has_oled {
-                OledDirty::Full
-            } else {
-                OledDirty::None
-            },
+            oled_dirty: OledDirty::initial(!waiting && has_oled),
             info,
             device: closed_for.is_none().then_some(device),
         };
@@ -2575,6 +2601,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         // One that is off is asked again and again: only the first time counts.
         let had_battery = slot.connected && slot.battery.is_some();
         slot.connected = false;
+        slot.device_save_due = None;
         slot.stop_asking_for_level();
         slot.oled_shown = false;
         slot.oled_last_frame = None;
@@ -2589,6 +2616,63 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
     /// later change moves it again.
     fn schedule_save(&mut self) {
         self.save_due = Some(self.now + SAVE_DELAY);
+    }
+
+    /// Saves pending changes to every device whose [`DEVICE_SAVE_DELAY`] has
+    /// elapsed at `now`.
+    fn save_due_devices(&mut self, now: Instant) {
+        for index in 0..self.slots.len() {
+            if self.slots[index]
+                .device_save_due
+                .is_some_and(|due| now >= due)
+            {
+                self.save_device_changes(index);
+            }
+        }
+    }
+
+    /// Saves pending changes to every connected device that has any waiting.
+    fn save_all_devices(&mut self) {
+        for index in 0..self.slots.len() {
+            let needs_save = self.slots[index].device_save_due.is_some()
+                || self.slots[index]
+                    .device
+                    .as_ref()
+                    .is_some_and(|device| device.has_unsaved_changes());
+            if needs_save {
+                self.save_device_changes(index);
+            }
+        }
+    }
+
+    /// Saves pending changes to the device in slot `index`, if it is connected
+    /// and reports unsaved changes.
+    pub(super) fn save_device_changes(&mut self, index: usize) {
+        self.slots[index].device_save_due = None;
+        if !self.slots[index].connected {
+            return;
+        }
+        let Some(device) = self.slots[index].device.as_mut() else {
+            return;
+        };
+        if !device.has_unsaved_changes() {
+            return;
+        }
+        let result = device.save_changes();
+        let name = &self.slots[index].info.name;
+        self.log
+            .note(|| format!("save {name}: {}", outcome(&result)));
+        if let Err(error) = result {
+            self.report(Msg::ApplyFailed(DeviceFailure {
+                device: self.slots[index].key,
+                action: FailedAction::Save,
+                setting: None,
+                reason: FailureReason::from_error(&error),
+            }));
+            if is_link_error(&error) {
+                self.lose_link(index, &error);
+            }
+        }
     }
 
     /// Marks OLED slots displaying device battery dirty so they redraw on the
@@ -15389,5 +15473,382 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    struct DeferredSaveState {
+        saved_limiter: bool,
+        live_limiter: bool,
+        unsaved: bool,
+        save_calls: usize,
+        save_error: Option<Error>,
+        events: VecDeque<mygearpanel_core::Result<Option<DeviceEvent>>>,
+    }
+
+    struct DeferredSaveDevice {
+        info: DeviceInfo,
+        supported: Vec<SettingKind>,
+        state: Arc<Mutex<DeferredSaveState>>,
+    }
+
+    impl DeferredSaveDevice {
+        fn boxed(
+            vendor_id: u16,
+            product_id: u16,
+            initial_limiter: bool,
+        ) -> (Box<dyn Device + Send>, Arc<Mutex<DeferredSaveState>>) {
+            let state = Arc::new(Mutex::new(DeferredSaveState {
+                saved_limiter: initial_limiter,
+                live_limiter: initial_limiter,
+                unsaved: false,
+                save_calls: 0,
+                save_error: None,
+                events: VecDeque::new(),
+            }));
+            let device = Self {
+                info: DeviceInfo {
+                    vendor_id,
+                    product_id,
+                    name: "Deferred Headset".to_owned(),
+                    kind: DeviceKind::Headset,
+                },
+                supported: vec![SettingKind::Headset(HeadsetSettingKind::VolumeLimiter)],
+                state: Arc::clone(&state),
+            };
+            (Box::new(device), state)
+        }
+    }
+
+    impl Device for DeferredSaveDevice {
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+
+        fn supported_settings(&self) -> &[SettingKind] {
+            &self.supported
+        }
+
+        fn apply(&mut self, setting: Setting) -> mygearpanel_core::Result<()> {
+            let Setting::Headset(HeadsetSetting::VolumeLimiter(enabled)) = setting else {
+                return Err(Error::UnsupportedSetting(setting.kind()));
+            };
+            let mut state = self.state.lock().unwrap();
+            state.live_limiter = enabled;
+            state.unsaved = true;
+            Ok(())
+        }
+
+        fn connection(&self) -> Connection {
+            Connection::Wireless
+        }
+
+        fn capabilities(&mut self) -> mygearpanel_core::Result<Capabilities> {
+            Ok(Capabilities {
+                dpi: None,
+                polling_rates: Vec::new(),
+                battery: true,
+                oled: None,
+                lighting: None,
+                level_steps: Vec::new(),
+                equalizers: Vec::new(),
+            })
+        }
+
+        fn read(&mut self, kind: SettingKind) -> mygearpanel_core::Result<Option<Setting>> {
+            if kind != SettingKind::Headset(HeadsetSettingKind::VolumeLimiter) {
+                return Err(Error::UnsupportedSetting(kind));
+            }
+            let state = self.state.lock().unwrap();
+            Ok(Some(Setting::Headset(HeadsetSetting::VolumeLimiter(
+                state.live_limiter,
+            ))))
+        }
+
+        fn battery(&mut self) -> mygearpanel_core::Result<Option<Battery>> {
+            Ok(Some(Battery::new(80, false).unwrap()))
+        }
+
+        fn keeps_settings(&self) -> bool {
+            true
+        }
+
+        fn has_unsaved_changes(&self) -> bool {
+            self.state.lock().unwrap().unsaved
+        }
+
+        fn save_changes(&mut self) -> mygearpanel_core::Result<()> {
+            let mut state = self.state.lock().unwrap();
+            if !state.unsaved {
+                return Ok(());
+            }
+            state.save_calls += 1;
+            if let Some(error) = state.save_error.take() {
+                return Err(error);
+            }
+            state.saved_limiter = state.live_limiter;
+            state.unsaved = false;
+            Ok(())
+        }
+
+        fn poll_event(
+            &mut self,
+            _timeout: Duration,
+        ) -> mygearpanel_core::Result<Option<DeviceEvent>> {
+            let mut state = self.state.lock().unwrap();
+            let event = state.events.pop_front().transpose()?.flatten();
+            if event == Some(DeviceEvent::Disconnected) {
+                state.unsaved = false;
+                state.live_limiter = state.saved_limiter;
+            }
+            Ok(event)
+        }
+    }
+
+    #[test]
+    fn deferred_device_save_batches_changes_and_sets_no_timer_when_idle() {
+        let dir = TempDir::new("deferred-save-batch");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1038, 0x22A1);
+        let (device, state) = DeferredSaveDevice::boxed(0x1038, 0x22A1, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        // Idle: no timer is scheduled and nothing is saved.
+        harness.turn_at(Duration::from_millis(10));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+        assert_eq!(harness.worker.next_deadline(), None);
+
+        // First change schedules a save 2 seconds later.
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+        assert_eq!(
+            harness.worker.next_deadline(),
+            Some(harness.start + Duration::from_millis(100) + DEVICE_SAVE_DELAY)
+        );
+
+        // Second change before the deadline moves it 2 seconds from the last change.
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(false)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(1500));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+        assert_eq!(
+            harness.worker.next_deadline(),
+            Some(harness.start + Duration::from_millis(1500) + DEVICE_SAVE_DELAY)
+        );
+
+        // Once 2 seconds pass after the last change, save runs once and no timer stays.
+        harness.turn_at(Duration::from_millis(1500) + DEVICE_SAVE_DELAY);
+        assert_eq!(state.lock().unwrap().save_calls, 1);
+        assert!(!state.lock().unwrap().unsaved);
+        assert_eq!(harness.worker.next_deadline(), None);
+    }
+
+    #[test]
+    fn deferred_device_save_sends_nothing_without_a_change() {
+        let dir = TempDir::new("deferred-save-clean");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let (device, state) = DeferredSaveDevice::boxed(0x1B1C, 0x1B7C, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+        harness.turn_at(Duration::from_millis(10));
+
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Asleep))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(20));
+
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Active))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(30));
+
+        harness
+            .worker
+            .environment
+            .icue
+            .store(true, Ordering::SeqCst);
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_millis(40));
+
+        harness.worker.finish();
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+    }
+
+    #[test]
+    fn deferred_device_save_flushes_at_exit() {
+        let dir = TempDir::new("deferred-save-exit");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1038, 0x22A1);
+        let (device, state) = DeferredSaveDevice::boxed(0x1038, 0x22A1, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+
+        harness.worker.finish();
+        assert_eq!(state.lock().unwrap().save_calls, 1);
+        assert!(state.lock().unwrap().saved_limiter);
+    }
+
+    #[test]
+    fn deferred_device_save_flushes_before_sleep() {
+        let dir = TempDir::new("deferred-save-sleep");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1038, 0x22A1);
+        let (device, state) = DeferredSaveDevice::boxed(0x1038, 0x22A1, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Asleep))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(200));
+        assert_eq!(state.lock().unwrap().save_calls, 1);
+        assert_eq!(harness.worker.next_deadline(), None);
+    }
+
+    #[test]
+    fn deferred_device_save_flushes_before_closing_for_vendor_app() {
+        let dir = TempDir::new("deferred-save-vendor-app");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1B1C, 0x1B7C);
+        let (device, state) = DeferredSaveDevice::boxed(0x1B1C, 0x1B7C, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+
+        harness
+            .worker
+            .environment
+            .icue
+            .store(true, Ordering::SeqCst);
+        harness.commands.send(Command::WindowShown).unwrap();
+        harness.turn_at(Duration::from_millis(200));
+        assert_eq!(state.lock().unwrap().save_calls, 1);
+        assert!(state.lock().unwrap().saved_limiter);
+    }
+
+    #[test]
+    fn deferred_device_save_forgotten_on_disconnect_and_reloaded_on_reconnect() {
+        let dir = TempDir::new("deferred-save-disconnect");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1038, 0x22A1);
+        let (device, state) = DeferredSaveDevice::boxed(0x1038, 0x22A1, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+
+        // Headset switched off before 2 s: pending save is forgotten.
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Disconnected)));
+        harness.turn_at(Duration::from_millis(500));
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+        assert_eq!(harness.worker.next_deadline(), None);
+
+        // Advancing past 2 s does not try to save.
+        harness.turn_at(Duration::from_millis(100) + DEVICE_SAVE_DELAY);
+        assert_eq!(state.lock().unwrap().save_calls, 0);
+
+        // Reconnect reads back the previously saved value (false).
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Ok(Some(DeviceEvent::Connected)));
+        harness.turn_at(Duration::from_secs(4));
+        let views = harness.last_views();
+        let headset = views.iter().find(|view| view.key == key).unwrap();
+        assert!(
+            headset
+                .settings
+                .contains(&Setting::Headset(HeadsetSetting::VolumeLimiter(false)))
+        );
+    }
+
+    #[test]
+    fn deferred_device_save_failure_is_reported_without_retrying_in_loop() {
+        let dir = TempDir::new("deferred-save-failure");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let key = DeviceKey::new(0x1038, 0x22A1);
+        let (device, state) = DeferredSaveDevice::boxed(0x1038, 0x22A1, false);
+        harness.will_find(vec![device]);
+        harness.worker.start(harness.start);
+
+        harness
+            .commands
+            .send(Command::Apply(
+                key,
+                Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_millis(100));
+
+        state.lock().unwrap().save_error = Some(Error::Protocol {
+            message: "flash busy".to_owned(),
+        });
+        harness.turn_at(Duration::from_millis(100) + DEVICE_SAVE_DELAY);
+
+        assert_eq!(state.lock().unwrap().save_calls, 1);
+        assert_eq!(harness.worker.next_deadline(), None);
+        let messages = harness.take_messages();
+        assert!(messages.contains(&Msg::ApplyFailed(DeviceFailure {
+            device: key,
+            action: FailedAction::Save,
+            setting: None,
+            reason: FailureReason::Protocol,
+        })));
     }
 }

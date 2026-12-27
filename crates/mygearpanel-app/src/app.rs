@@ -1281,7 +1281,7 @@ fn set_low_battery(model: &mut Model, device: DeviceKey, percent: u8) -> Effect 
 /// again on the next connect, so no banner is shown; a value the user chose
 /// is always reported.
 fn is_link_failure_of_worker(failure: DeviceFailure) -> bool {
-    failure.action != FailedAction::Apply
+    !matches!(failure.action, FailedAction::Apply | FailedAction::Save)
         && matches!(
             failure.reason,
             FailureReason::NotConnected | FailureReason::TimedOut
@@ -4248,6 +4248,7 @@ mod tests {
         for (action, reason) in [
             (FailedAction::Apply, FailureReason::NotConnected),
             (FailedAction::Apply, FailureReason::TimedOut),
+            (FailedAction::Save, FailureReason::NotConnected),
             (FailedAction::Restore, FailureReason::Protocol),
             (FailedAction::Read, FailureReason::Transport),
         ] {

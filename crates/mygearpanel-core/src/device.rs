@@ -225,6 +225,24 @@ pub trait Device {
         true
     }
 
+    /// Tells whether changes sent to the device have not been saved in its
+    /// own memory yet and wait for [`Self::save_changes`]. The default is
+    /// `false`: every change is already saved or lives only while the device
+    /// runs.
+    fn has_unsaved_changes(&self) -> bool {
+        false
+    }
+
+    /// Writes pending changes to the device's own memory, if any wait
+    /// ([`Self::has_unsaved_changes`]). The default does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport/protocol error if talking to the device fails.
+    fn save_changes(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Reads what the device has stored in the blocks that this driver knows how
     /// to write, as text for a file ([`backup_text`](crate::backup_text)). What
     /// the device does not give back, or the driver does not read, is missing;
