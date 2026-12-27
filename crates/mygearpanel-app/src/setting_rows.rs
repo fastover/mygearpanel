@@ -125,13 +125,16 @@ pub(crate) fn stepped_percent_row(
     slider_row(&format!("{name} (%)"), slider)
 }
 
-fn step_of_percent(value: u8, max_step: u8) -> u8 {
+/// Maps a percent `value` (`0..=100`) to the nearest discrete step in
+/// `0..=max_step`.
+pub(crate) fn step_of_percent(value: u8, max_step: u8) -> u8 {
     let value = u16::from(value.min(PERCENT_MAX));
     let max = u16::from(max_step);
     u8::try_from((value * max + 50) / 100).unwrap_or(max_step)
 }
 
-fn percent_of_step(step: u8, max_step: u8) -> u8 {
+/// Maps a discrete `step` in `0..=max_step` to a percent (`0..=100`).
+pub(crate) fn percent_of_step(step: u8, max_step: u8) -> u8 {
     let step = u16::from(step.min(max_step));
     let max = u16::from(max_step);
     u8::try_from((step * 100 + max / 2) / max).unwrap_or(PERCENT_MAX)

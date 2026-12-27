@@ -16,7 +16,10 @@ use mygearpanel_ui::widget::{self, Badge, Banner, Card, Choices, Label, Switch};
 
 use crate::app::{DeviceTab, HelpTopic, Msg};
 use crate::devices::DeviceView;
-use crate::setting_rows::{device_page, named_row, percent_row, stepped_percent_row, with_help};
+use crate::setting_rows::{
+    device_page, named_row, percent_of_step, percent_row, step_of_percent, stepped_percent_row,
+    with_help,
+};
 use crate::settings_store::DeviceKey;
 
 /// Which quiet game sounds are amplified, in the order shown.
@@ -76,8 +79,8 @@ const AUTO_SHUT_OFFS: [AutoShutOff; 5] = [
     AutoShutOff::After30Minutes,
 ];
 
-/// Four discrete levels of mic monitoring (Off, Low, Medium, High).
-const MIC_MONITORING_LEVELS: [u8; 4] = [0, 33, 67, 100];
+/// Four discrete steps of mic monitoring (Off, Low, Medium, High).
+const MIC_MONITORING_STEPS: [u8; 4] = [0, 1, 2, 3];
 
 /// Brightness levels of the microphone mute light, in the order shown.
 const MUTE_LED_LEVELS: [MuteLedBrightness; 4] = [
@@ -391,18 +394,18 @@ impl Page<'_> {
                 .level_max_step(HeadsetSettingKind::MicMonitoring)
                 == Some(3)
             {
-                let step = usize::from(((u16::from(level.get()) * 3 + 50) / 100).min(3));
-                let current = MIC_MONITORING_LEVELS[step];
-                let label = |percent| match percent {
+                let step = step_of_percent(level.get(), 3);
+                let label = |step| match step {
                     0 => strings.mic_monitoring_off,
-                    33 => strings.mic_monitoring_low,
-                    67 => strings.mic_monitoring_medium,
+                    1 => strings.mic_monitoring_low,
+                    2 => strings.mic_monitoring_medium,
                     _ => strings.mic_monitoring_high,
                 };
-                let choices =
-                    self.choices(&MIC_MONITORING_LEVELS, current, true, label, |percent| {
-                        HeadsetSetting::MicMonitoring(Level::new(percent).unwrap_or(Level::ZERO))
-                    });
+                let choices = self.choices(&MIC_MONITORING_STEPS, step, true, label, |step| {
+                    HeadsetSetting::MicMonitoring(
+                        Level::new(percent_of_step(step, 3)).unwrap_or(Level::ZERO),
+                    )
+                });
                 card = card.child(named_row(strings.mic_monitoring, choices.into()));
             } else {
                 card = card.child(self.level(
