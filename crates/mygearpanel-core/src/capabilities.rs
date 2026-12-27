@@ -1,6 +1,8 @@
 //! What a connected device can do, as it reports it.
 
-use crate::{Dpi, Error, HeadsetSettingKind, PollingRate, Result, SettingKind, StoredEffects};
+use crate::{
+    Dpi, Equalizer, Error, HeadsetSettingKind, PollingRate, Result, SettingKind, StoredEffects,
+};
 
 /// A run of evenly spaced DPI values: `from`, `from + step`, ... up to `to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +319,18 @@ pub struct LightingCapabilities {
     pub stored: Option<StoredEffects>,
 }
 
+/// Band frequencies and gain range of one headset equalizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EqualizerSpec {
+    /// Which equalizer this describes.
+    pub equalizer: Equalizer,
+    /// Center frequency of each of the ten bands, in hertz.
+    pub frequencies: [u16; 10],
+    /// Maximum positive gain in tenths of a decibel (the minimum is
+    /// `-max_gain`), like [`Gain::MAX`](crate::Gain::MAX).
+    pub max_gain: i8,
+}
+
 /// The limits of the settings a device supports, and what it has besides
 /// settings. Which settings it has is said only by
 /// [`Device::supported_settings`](crate::Device::supported_settings).
@@ -336,6 +350,8 @@ pub struct Capabilities {
     /// have fewer than 101 positions (for example `7` for 8 levels `0..=7`, or
     /// `3` for 4 levels `0..=3`).
     pub level_steps: Vec<(HeadsetSettingKind, u8)>,
+    /// Band frequencies and gain limits for each equalizer the device supports.
+    pub equalizers: Vec<EqualizerSpec>,
 }
 
 impl Capabilities {
@@ -346,6 +362,15 @@ impl Capabilities {
         self.level_steps
             .iter()
             .find_map(|&(setting, max)| (setting == kind).then_some(max))
+    }
+
+    /// Returns the frequencies and gain limit of `equalizer`, if declared.
+    #[must_use]
+    pub fn equalizer(&self, equalizer: Equalizer) -> Option<EqualizerSpec> {
+        self.equalizers
+            .iter()
+            .copied()
+            .find(|spec| spec.equalizer == equalizer)
     }
 }
 

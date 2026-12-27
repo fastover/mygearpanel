@@ -295,15 +295,16 @@ All commands are sent on `ep=0x00` (`wIndex=3`); replies arrive on `ep=0x84`
 #### Equalizer preset name read (`0xA6`) and write (`0xA7`)
 
 - Read request: `a6 <domain> 00...`
-- Read response: `a6 <domain> 00 <ASCII preset name> 00...`
-- Write request: `a7 <domain> 00 <ASCII preset name> 00...`
+- Read response: `a6 <domain> <custom> <ASCII preset name> 00...`
+- Write request: `a7 <domain> <custom> <ASCII preset name> 00...`
 - Response to write: none
 - Domain byte:
   - `0x00`: 2.4 GHz wireless audio
   - `0x01`: Bluetooth audio
   - `0x02`: microphone
 - Notes:
-  - Byte `[2]` was `0x00` in every captured read and write.
+  - Byte `[2]` is `0x00` for built-in presets (`"Flat"`, `"#Blud"`,
+    `"Balanced"`) and `0x01` after editing bands in GG (`"Flat edited"`).
   - Observed names: `"Flat"` (`46 6c 61 74`), `"#Blud"` (`23 42 6c 75 64`),
     `"Balanced"` (`42 61 6c 61 6e 63 65 64`).
 - Source: [S4] (**single source**)
@@ -321,9 +322,9 @@ Each 6-byte band record:
 | Band offset | Size | Type | Observed values / meaning |
 | ----------- | ---- | ---- | ------------------------- |
 | `0` | 2 | `u16` LE | Frequency in Hz (`32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000` in `Flat`; `31, 62` on mic startup / `Balanced`; `60, 120, 250, 2000, 6000, 8000, 12000` in `#Blud`; `10000` in the last 3 bands of `#Blud`) |
-| `2` | 1 | `u8` | Unknown: `0x00` in the last 3 bands of `#Blud`; `0x01` in all bands of `Flat`, bands 1–7 of `#Blud` and bands 2–9 of `Balanced`; `0x04` in band 1 of `Balanced`; `0x05` in band 10 of `Balanced` (see Open questions) |
-| `3` | 1 | `i8`? | `0x00` in every band of `Flat`; observed `0x0A`, `0x14`, `0x1E`, `0x28`, `0x3C`, `0x88`, `0xE2`, `0xEC` in non-flat presets (likely signed gain in tenths of a dB, e.g. `0x88` = -120 matching GG's ±12 dB range; unconfirmed — see Open questions) |
-| `4` | 2 | `u16` LE? | Unknown: `86 05` (`0x0586`) in `Flat`, `c3 02` (`0x02C3`) in most `#Blud` and `Balanced` bands, and `e8 03` (`0x03E8`) in band 4 of `#Blud` (see Open questions) |
+| `2` | 1 | `u8` | Likely filter type: `0x00` in the unused last 3 bands of `#Blud` (10 kHz, 0 dB); `0x01` in all bands of `Flat`, bands 1–7 of `#Blud`, bands 2–9 of `Balanced`, and GG's edited bands; `0x04` in band 1 of `Balanced`; `0x05` in band 10 of `Balanced` (see Open questions) |
+| `3` | 1 | `i8` | Signed gain in tenths of a dB (`-120..=120`, i.e. -12.0 to +12.0 dB): confirmed `0x3C` (+6.0 dB), `0xC4` (-6.0 dB), `0x78` (+12.0 dB), `0x01` (+0.1 dB), `0x00` (0.0 dB), `0x88` (-12.0 dB) |
+| `4` | 2 | `u16` LE | Likely Q factor × 1000: `86 05` (`1414`, ≈ √2 in `Flat` and edited bands), `c3 02` (`707`, ≈ 1/√2 in `#Blud` and `Balanced`), `e8 03` (`1000` in band 4 of `#Blud`) (see Open questions) |
 
 - Notes:
   - The last 3 bands of `#Blud` were all `10 27 00 00 c3 02`.
@@ -456,13 +457,12 @@ unconfirmed setters to a device.
 - `0xB0` byte `[8]` briefly reported `0x01` while the headset was disconnected
   (`b0 02 2f 00 64 64 00 00 01`), even though Bluetooth call attenuation had
   been restored to `0x00`.
-- Exact meaning of the remaining fields in each 6-byte `0x32` / `0x33` EQ band
-  record: band offset `2` (`0x00`, `0x01`, `0x04`, `0x05`), confirmation of
-  band offset `3` scaling (likely signed tenths of a dB), band offsets `4..=5`
-  (`0x0586`, `0x02C3`, `0x03E8`), and the exact role of `0x27` between `0x33`
-  and `0x09`.
-- Meaning of `0xA0` trailing bytes `[3..=5]` (`01 00 ff`), query `0x14`
-  (reply `14 ff`), and `0xA6`/`0xA7` byte `[2]` (`0x00`).
+- Confirmation of `0x32`/`0x33` band offset `2` (likely filter type: `0x00`
+  disabled, `0x01` peaking, `0x04` low-shelf, `0x05` high-shelf) and band
+  offsets `4..=5` (likely Q × 1000: `1414`, `707`, `1000`), and the exact role
+  of `0x27` sent between `0x33` and `0x09` when saving an equalizer.
+- Meaning of `0xA0` trailing bytes `[3..=5]` (`01 00 ff`) and query `0x14`
+  (reply `14 ff`).
 - Untested value endpoints: microphone volume `0x00..=0x01` / `0x05..=0x06`
   (HeadsetControl [S5] lists `0..=7`).
 - Whether `0x09` is required for settings to take effect immediately or only to

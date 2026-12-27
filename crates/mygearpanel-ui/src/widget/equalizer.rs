@@ -95,7 +95,7 @@ impl<Msg: 'static> From<Equalizer<Msg>> for Element<Msg> {
             }),
             caption(""),
         );
-        let bands = bands.into_iter().map(|band| {
+        let bands = bands.into_iter().enumerate().map(|(index, band)| {
             let value = Value {
                 current: band.value,
                 scale,
@@ -118,7 +118,7 @@ impl<Msg: 'static> From<Equalizer<Msg>> for Element<Msg> {
             let value = Self::leaf(value).width(Length::Fill);
             column(value, slider, caption(&band.name))
                 .share_drag()
-                .key(band.name)
+                .key(index.to_string())
                 .width(Length::Fill)
         });
         Self::row(std::iter::once(ends).chain(bands).collect())
@@ -529,6 +529,30 @@ mod tests {
         program.handle(InputEvent::Key(Key::Down), &mut text);
 
         assert_eq!(program.model(), &[5, -5]);
+    }
+
+    #[test]
+    fn equalizer_keeps_focus_when_two_bands_share_the_same_name() {
+        let mut text = RecordingCanvas::new();
+        let mut program = Program::new(
+            [0_i32, 0],
+            |bands: &mut [i32; 2], (index, value)| bands[index] = value,
+            |bands: &[i32; 2]| {
+                Equalizer::new(90, 5, |value| value.to_string())
+                    .band("10k", bands[0], |value| (0, value))
+                    .band("10k", bands[1], |value| (1, value))
+                    .into()
+            },
+            Theme::dark(),
+        );
+        program.resize(SIZE, &mut text);
+        program.handle(InputEvent::Key(Key::Tab), &mut text);
+        program.handle(InputEvent::Key(Key::Tab), &mut text);
+
+        program.handle(InputEvent::Key(Key::Up), &mut text);
+        program.handle(InputEvent::Key(Key::Up), &mut text);
+
+        assert_eq!(program.model(), &[0, 10]);
     }
 
     #[test]

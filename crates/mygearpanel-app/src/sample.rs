@@ -210,6 +210,7 @@ pub fn sample_mouse() -> DeviceView {
             oled: None,
             lighting: None,
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         },
         supported: vec![
             SettingKind::Dpi,
@@ -586,6 +587,7 @@ fn headset() -> DeviceView {
 
 /// A headset that keeps its settings itself, with one value for each.
 fn headset_with_settings() -> DeviceView {
+    const STEALTH_MAX_GAIN: i8 = 90;
     let mut view = headset();
     view.keeps_settings = true;
     view.key = DeviceKey::new(0x10f5, 0x2287);
@@ -631,9 +633,22 @@ fn headset_with_settings() -> DeviceView {
                 equalizer,
                 band,
                 gain,
+                frequency_hz: None,
             })
         })
     };
+    view.capabilities.equalizers = vec![
+        mygearpanel_core::EqualizerSpec {
+            equalizer: Equalizer::Game,
+            frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+            max_gain: STEALTH_MAX_GAIN,
+        },
+        mygearpanel_core::EqualizerSpec {
+            equalizer: Equalizer::Mic,
+            frequencies: [100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300],
+            max_gain: STEALTH_MAX_GAIN,
+        },
+    ];
     view.settings = settings
         .into_iter()
         .chain(bands(Equalizer::Game, [60, 50, 40, 20, 0, 0, 0, 0, 0, 0]))
@@ -650,7 +665,9 @@ fn headset_with_settings() -> DeviceView {
 /// A wireless headset with volume limiter, microphone, auto shut-off, mute
 /// light, Bluetooth and battery settings.
 fn headset_simple(connection: Option<Connection>) -> DeviceView {
-    let settings = vec![
+    const NOVA7_FREQUENCIES: [u16; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    const NOVA7_MAX_GAIN: i8 = 120;
+    let mut settings = vec![
         Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
         Setting::Headset(HeadsetSetting::MicMuted(false)),
         Setting::Headset(HeadsetSetting::MicSensitivity(
@@ -666,6 +683,21 @@ fn headset_simple(connection: Option<Connection>) -> DeviceView {
             BluetoothCallAttenuation::Lower12Db,
         )),
     ];
+    for (equalizer, gains) in [
+        (Equalizer::Game, [60_i8, 30, 10, 0, 0, 20, 20, 20, 40, 0]),
+        (Equalizer::Mic, [-120_i8, 0, 0, -30, -20, 0, 20, 30, 10, 0]),
+    ] {
+        for (band, tenths) in Band::all().zip(gains) {
+            if let Some(gain) = Gain::new(tenths) {
+                settings.push(Setting::Headset(HeadsetSetting::EqualizerBand {
+                    equalizer,
+                    band,
+                    gain,
+                    frequency_hz: Some(NOVA7_FREQUENCIES[usize::from(band.index())]),
+                }));
+            }
+        }
+    }
     let supported = settings.iter().map(Setting::kind).collect();
     DeviceView {
         key: DeviceKey::new(0x1038, 0x22A1),
@@ -690,6 +722,18 @@ fn headset_simple(connection: Option<Connection>) -> DeviceView {
             level_steps: vec![
                 (HeadsetSettingKind::MicSensitivity, 7),
                 (HeadsetSettingKind::MicMonitoring, 3),
+            ],
+            equalizers: vec![
+                mygearpanel_core::EqualizerSpec {
+                    equalizer: Equalizer::Game,
+                    frequencies: NOVA7_FREQUENCIES,
+                    max_gain: NOVA7_MAX_GAIN,
+                },
+                mygearpanel_core::EqualizerSpec {
+                    equalizer: Equalizer::Mic,
+                    frequencies: NOVA7_FREQUENCIES,
+                    max_gain: NOVA7_MAX_GAIN,
+                },
             ],
         },
         supported,
@@ -732,6 +776,7 @@ fn other_device(
             oled: None,
             lighting: None,
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         },
         supported: Vec::new(),
         settings: Vec::new(),

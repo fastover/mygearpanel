@@ -149,6 +149,7 @@ impl<T: Transport> LogitechMouse<T> {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: Vec::new(),
             notifications: VecDeque::new(),
@@ -294,6 +295,7 @@ impl<T: Transport> LogitechMouse<T> {
             oled: None,
             lighting: None,
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         };
         self.supported = [
             (SettingKind::Dpi, true),

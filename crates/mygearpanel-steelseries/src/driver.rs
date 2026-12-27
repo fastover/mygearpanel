@@ -6,33 +6,40 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use mygearpanel_core::{
-    Battery, Brightness, Capabilities, Connection, Device, DeviceEvent, DeviceInfo, Error,
-    HeadsetSetting, HeadsetSettingKind, KeyboardLayout, Lighting, Result, Setting, SettingKind,
-    Transport, WaitHandle,
+    Band, Battery, Brightness, Capabilities, Connection, Device, DeviceEvent, DeviceInfo,
+    Equalizer, EqualizerSpec, Error, HeadsetSetting, HeadsetSettingKind, KeyboardLayout, Lighting,
+    Result, Setting, SettingKind, Transport, WaitHandle,
 };
 
 use crate::models::{KeyIdRange, Model};
 use crate::protocol::{
-    HEADSET_REPORT_LEN, HeadsetAudioSettings, HeadsetBluetoothSettings, HeadsetNotification,
-    HeadsetPowerSettings, HeadsetStatus, OLED_PIXELS_LEN, decode_headset_audio,
-    decode_headset_bluetooth, decode_headset_mic_muted, decode_headset_notification,
-    decode_headset_power, decode_headset_status, encode_direct_lighting, encode_headset_audio_read,
+    HEADSET_EQ_BAND_COUNT, HEADSET_EQ_FREQUENCIES, HEADSET_REPORT_LEN, HeadsetAudioSettings,
+    HeadsetBluetoothSettings, HeadsetEqBand, HeadsetNotification, HeadsetPowerSettings,
+    HeadsetStatus, OLED_PIXELS_LEN, decode_headset_audio, decode_headset_bluetooth,
+    decode_headset_eq, decode_headset_mic_muted, decode_headset_notification, decode_headset_power,
+    decode_headset_status, encode_direct_lighting, encode_headset_audio_read,
     encode_headset_auto_shut_off, encode_headset_bluetooth_call_attenuation,
-    encode_headset_bluetooth_on_power_up, encode_headset_mic_volume, encode_headset_mute_led,
-    encode_headset_power_read, encode_headset_save, encode_headset_sidetone,
-    encode_headset_status_request, encode_headset_volume_limiter, encode_oled_frame,
-    encode_onboard_lighting, is_headset_audio_reply, is_headset_power_reply,
-    is_headset_status_reply,
+    encode_headset_bluetooth_on_power_up, encode_headset_eq_commit, encode_headset_eq_name_write,
+    encode_headset_eq_read, encode_headset_eq_write, encode_headset_mic_volume,
+    encode_headset_mute_led, encode_headset_power_read, encode_headset_save,
+    encode_headset_sidetone, encode_headset_status_request, encode_headset_volume_limiter,
+    encode_oled_frame, encode_onboard_lighting, is_headset_audio_reply, is_headset_eq_reply,
+    is_headset_power_reply, is_headset_status_reply,
 };
 
-/// How long to wait for a `0xB0`, `0x20`, or `0xA0` reply from the Arctis Nova 7 transmitter.
+/// How long to wait for a `0xB0`, `0x20`, `0x32`, or `0xA0` reply from the Arctis Nova 7 transmitter.
 const HEADSET_STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Highest equalizer gain supported by the Arctis Nova 7, in tenths of a
+/// decibel (+12.0 dB).
+const HEADSET_MAX_EQ_GAIN: i8 = 120;
 
 /// Maximum diagnostic note lines kept between [`Device::take_notes`] calls.
 const MAX_NOTES: usize = 32;
 
-/// Settings supported by [`SteelSeriesHeadset`].
-const HEADSET_SETTINGS: &[SettingKind] = &[
+/// Base settings supported by [`SteelSeriesHeadset`] before the 10-band
+/// game and microphone equalizers.
+const HEADSET_BASE_SETTINGS: &[SettingKind] = &[
     SettingKind::Headset(HeadsetSettingKind::VolumeLimiter),
     SettingKind::Headset(HeadsetSettingKind::MicMuted),
     SettingKind::Headset(HeadsetSettingKind::MicSensitivity),
@@ -42,6 +49,18 @@ const HEADSET_SETTINGS: &[SettingKind] = &[
     SettingKind::Headset(HeadsetSettingKind::BluetoothOnPowerUp),
     SettingKind::Headset(HeadsetSettingKind::BluetoothCallAttenuation),
 ];
+
+fn headset_supported_settings() -> Vec<SettingKind> {
+    let mut supported = HEADSET_BASE_SETTINGS.to_vec();
+    for equalizer in [Equalizer::Game, Equalizer::Mic] {
+        for band in Band::all() {
+            supported.push(SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
+                equalizer, band,
+            )));
+        }
+    }
+    supported
+}
 
 /// A connected SteelSeries Apex keyboard.
 #[derive(Debug)]
@@ -87,6 +106,7 @@ impl<T: Transport> SteelSeriesKeyboard<T> {
                 oled: model.oled,
                 lighting: model.lighting,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported,
             lighting_key_ranges: model.lighting_key_ranges,
@@ -214,19 +234,22 @@ impl<T: Transport> Device for SteelSeriesKeyboard<T> {
 
 /// A SteelSeries Arctis Nova 7 wireless headset behind its USB transmitter.
 ///
-/// Reads and applies onboard settings over `MI_03` (`0x20`, `0xA0`, `0xB0`,
-/// `0x37`, `0x39`, `0x3A`, `0xA3`, `0xAE`, `0xB2`, `0xB3`, `0x09`) and listens
-/// passively for connection, battery, charging, and microphone mute
-/// notifications on `MI_05`.
+/// Reads and applies onboard settings over `MI_03` (`0x20`, `0x32`, `0xA0`,
+/// `0xB0`, `0x33`, `0x37`, `0x39`, `0x3A`, `0xA3`, `0xA7`, `0xAE`, `0xB2`,
+/// `0xB3`, `0x27`, `0x09`) and listens passively for connection, battery,
+/// charging, and microphone mute notifications on `MI_05`.
 #[derive(Debug)]
 pub struct SteelSeriesHeadset<T: Transport> {
     transport: T,
     info: DeviceInfo,
     connection: Connection,
     has_battery: bool,
+    supported: Vec<SettingKind>,
     connected: bool,
     waiting: bool,
     battery: Option<Battery>,
+    game_eq: Option<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]>,
+    mic_eq: Option<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]>,
     pending_events: VecDeque<DeviceEvent>,
     notes: Vec<String>,
 }
@@ -278,9 +301,12 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             },
             connection: model.connection,
             has_battery: model.battery,
+            supported: headset_supported_settings(),
             connected: false,
             waiting: true,
             battery: None,
+            game_eq: None,
+            mic_eq: None,
             pending_events: VecDeque::new(),
             notes: Vec::new(),
         }
@@ -351,6 +377,29 @@ impl<T: Transport> SteelSeriesHeadset<T> {
         decode_headset_power(&buf[..len])
     }
 
+    /// Sends `0x32 <domain>` and decodes the current 10-band equalizer.
+    fn query_eq(&mut self, equalizer: Equalizer) -> Result<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]> {
+        let request = encode_headset_eq_read(equalizer);
+        let (buf, len) =
+            self.query_reply(&request, |report| is_headset_eq_reply(report, equalizer))?;
+        decode_headset_eq(&buf[..len], equalizer)
+    }
+
+    fn eq_slot_mut(
+        &mut self,
+        equalizer: Equalizer,
+    ) -> &mut Option<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]> {
+        match equalizer {
+            Equalizer::Game => &mut self.game_eq,
+            Equalizer::Mic => &mut self.mic_eq,
+        }
+    }
+
+    fn clear_eq_cache(&mut self) {
+        self.game_eq = None;
+        self.mic_eq = None;
+    }
+
     /// Updates internal state from a decoded `MI_05` notification and returns
     /// the corresponding [`DeviceEvent`], if the state changed.
     fn event_of(&mut self, notification: HeadsetNotification) -> Option<DeviceEvent> {
@@ -367,6 +416,7 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             HeadsetNotification::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.clear_eq_cache();
                     Some(DeviceEvent::Disconnected)
                 } else {
                     None
@@ -429,7 +479,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
     }
 
     fn supported_settings(&self) -> &[SettingKind] {
-        HEADSET_SETTINGS
+        &self.supported
     }
 
     fn keeps_settings(&self) -> bool {
@@ -458,6 +508,30 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             }
             Setting::Headset(HeadsetSetting::BluetoothCallAttenuation(mode)) => {
                 encode_headset_bluetooth_call_attenuation(mode)
+            }
+            Setting::Headset(HeadsetSetting::EqualizerBand {
+                equalizer,
+                band,
+                gain,
+                ..
+            }) => {
+                if self.waiting || !self.connected {
+                    return Err(Error::Disconnected);
+                }
+                let mut bands = self.query_eq(equalizer)?;
+                let target = &mut bands[usize::from(band.index())];
+                target.gain = gain;
+                if target.filter_type == 0x00 && gain.get() != 0 {
+                    target.filter_type = 0x01;
+                }
+                self.transport
+                    .write(&encode_headset_eq_name_write(equalizer, true, "Custom"))?;
+                self.transport
+                    .write(&encode_headset_eq_write(equalizer, &bands))?;
+                self.transport.write(&encode_headset_eq_commit())?;
+                self.transport.write(&encode_headset_save())?;
+                *self.eq_slot_mut(equalizer) = None;
+                return Ok(());
             }
             Setting::Headset(HeadsetSetting::MicMuted(_)) => {
                 return Err(Error::InvalidValue {
@@ -494,17 +568,46 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                 (HeadsetSettingKind::MicSensitivity, 7),
                 (HeadsetSettingKind::MicMonitoring, 3),
             ],
+            equalizers: vec![
+                EqualizerSpec {
+                    equalizer: Equalizer::Game,
+                    frequencies: HEADSET_EQ_FREQUENCIES,
+                    max_gain: HEADSET_MAX_EQ_GAIN,
+                },
+                EqualizerSpec {
+                    equalizer: Equalizer::Mic,
+                    frequencies: HEADSET_EQ_FREQUENCIES,
+                    max_gain: HEADSET_MAX_EQ_GAIN,
+                },
+            ],
         })
     }
 
     fn read(&mut self, kind: SettingKind) -> Result<Option<Setting>> {
-        if !HEADSET_SETTINGS.contains(&kind) {
+        if !self.supported.contains(&kind) {
             return Err(Error::UnsupportedSetting(kind));
         }
         if self.waiting || !self.connected {
             return Ok(None);
         }
         match kind {
+            SettingKind::Headset(HeadsetSettingKind::EqualizerBand(equalizer, band)) => {
+                let bands = match (band.index(), *self.eq_slot_mut(equalizer)) {
+                    (0, _) | (_, None) => {
+                        let fresh = self.query_eq(equalizer)?;
+                        *self.eq_slot_mut(equalizer) = Some(fresh);
+                        fresh
+                    }
+                    (_, Some(cached)) => cached,
+                };
+                let record = bands[usize::from(band.index())];
+                Ok(Some(Setting::Headset(HeadsetSetting::EqualizerBand {
+                    equalizer,
+                    band,
+                    gain: record.gain,
+                    frequency_hz: Some(record.frequency_hz),
+                })))
+            }
             SettingKind::Headset(HeadsetSettingKind::VolumeLimiter) => {
                 let audio = self.query_audio()?;
                 Ok(Some(Setting::Headset(HeadsetSetting::VolumeLimiter(
@@ -568,6 +671,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.clear_eq_cache();
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(None)
@@ -586,6 +690,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.clear_eq_cache();
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(())

@@ -471,6 +471,7 @@ impl<T: Transport> Device for CorsairKeyboard<T> {
                 stored: None,
             }),
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         })
     }
 

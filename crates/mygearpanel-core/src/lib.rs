@@ -41,7 +41,8 @@ mod transport;
 pub use backup::{backup_text, is_whole_backup};
 pub use battery::Battery;
 pub use capabilities::{
-    BrightnessControl, Capabilities, DpiRange, DpiSegment, LightingCapabilities, OledSpec,
+    BrightnessControl, Capabilities, DpiRange, DpiSegment, EqualizerSpec, LightingCapabilities,
+    OledSpec,
 };
 pub use control::{ComputerControl, ControlCapabilities, InputEvent, LightFrame, PartId, Shortcut};
 pub use device::{AskSchedule, Connection, Device, DeviceEvent, DeviceInfo, DeviceKind};

@@ -193,6 +193,7 @@ mod tests {
             equalizer: Equalizer::Game,
             band: first_band(),
             gain: Gain::new(tenths).unwrap(),
+            frequency_hz: None,
         }
     }
 

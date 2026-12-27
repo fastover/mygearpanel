@@ -90,6 +90,7 @@ impl<T: Transport> Device for ExampleMouse<T> {
             oled: None,
             lighting: None,
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         })
     }
 

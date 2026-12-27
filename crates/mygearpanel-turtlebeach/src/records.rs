@@ -191,7 +191,9 @@ pub(crate) fn encode_value(setting: HeadsetSetting) -> Option<i16> {
         | HeadsetSetting::HearingBoostLevel(level)
         | HeadsetSetting::NoiseCancellationBalance(level)
         | HeadsetSetting::HubLight { level, .. } => Some(i16::from(level.get())),
-        HeadsetSetting::EqualizerBand { gain, .. } => Some(i16::from(gain.get())),
+        HeadsetSetting::EqualizerBand { gain, .. } => (-MAX_GAIN..=MAX_GAIN)
+            .contains(&gain.get())
+            .then(|| i16::from(gain.get())),
         HeadsetSetting::AutoShutOff(value) => number_of(AUTO_SHUT_OFF, &value),
         HeadsetSetting::HearingBoostMode(value) => number_of(HEARING_BOOST_MODES, &value),
         HeadsetSetting::Wheel(value) => number_of(WHEEL_FUNCTIONS, &value).map(|number| number + 1),
@@ -209,6 +211,10 @@ pub(crate) fn encode_value(setting: HeadsetSetting) -> Option<i16> {
         HeadsetSetting::MicPreset(value) => number_of(MIC_PRESETS, &value),
     }
 }
+
+/// Highest equalizer gain supported by the Stealth Pro II, in tenths of a
+/// decibel (+9.0 dB).
+pub(crate) const MAX_GAIN: i8 = 90;
 
 /// Returns the setting of `kind` with the value that `number` stands for, or
 /// `None` if the number is unknown.
@@ -249,7 +255,11 @@ pub(crate) fn decode_value(kind: HeadsetSettingKind, number: i16) -> Option<Head
         HeadsetSettingKind::EqualizerBand(equalizer, band) => HeadsetSetting::EqualizerBand {
             equalizer,
             band,
-            gain: i8::try_from(number).ok().and_then(Gain::new)?,
+            gain: i8::try_from(number)
+                .ok()
+                .filter(|tenths| (-MAX_GAIN..=MAX_GAIN).contains(tenths))
+                .and_then(Gain::new)?,
+            frequency_hz: None,
         },
         HeadsetSettingKind::HubLight(light) => HeadsetSetting::HubLight {
             light,

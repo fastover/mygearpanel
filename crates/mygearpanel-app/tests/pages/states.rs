@@ -890,6 +890,7 @@ pub fn steelseries_keyboard() -> DeviceView {
                 stored: None,
             }),
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         },
         supported: vec![SettingKind::Brightness, SettingKind::Lighting],
         settings: Vec::new(),

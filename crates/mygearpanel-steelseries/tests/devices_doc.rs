@@ -16,7 +16,7 @@ const START: &str = "<!-- devices:steelseries:start -->";
 const END: &str = "<!-- devices:steelseries:end -->";
 const KEYBOARD_SETTINGS: &str = "static RGB lighting, brightness, OLED live stats (128x40)";
 const HEADSET_SETTINGS: &str =
-    "volume limiter, microphone, auto shut-off, mute light, Bluetooth, battery";
+    "volume limiter, microphone, equalizers, auto shut-off, mute light, Bluetooth, battery";
 
 fn devices_md() -> &'static Path {
     Path::new(concat!(

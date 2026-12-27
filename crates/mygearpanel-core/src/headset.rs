@@ -46,6 +46,9 @@ pub enum HeadsetSetting {
         band: Band,
         /// Its gain.
         gain: Gain,
+        /// Center frequency reported by the headset, in hertz, when a device
+        /// stores per-band frequencies that can change with the active preset.
+        frequency_hz: Option<u16>,
     },
     /// Brightness of a light on the charging hub.
     HubLight {
@@ -213,16 +216,19 @@ impl Level {
     }
 }
 
-/// The gain of an equalizer band in tenths of a decibel, from -9 to 9 dB.
+/// The gain of an equalizer band in tenths of a decibel, from -12 to 12 dB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Gain(i8);
 
 impl Gain {
+    /// Zero gain (0.0 dB).
+    pub const ZERO: Self = Self(0);
+
     /// Highest gain in tenths of a decibel; the lowest is `-MAX`.
-    pub const MAX: i8 = 90;
+    pub const MAX: i8 = 120;
 
     /// Creates a gain from tenths of a decibel, or returns `None` outside
-    /// `-90..=90`.
+    /// `-120..=120`.
     ///
     /// # Examples
     ///
@@ -230,7 +236,7 @@ impl Gain {
     /// use mygearpanel_core::Gain;
     ///
     /// assert_eq!(Gain::new(-35).map(Gain::get), Some(-35));
-    /// assert_eq!(Gain::new(91), None);
+    /// assert_eq!(Gain::new(121), None);
     /// ```
     #[must_use]
     pub const fn new(tenths: i8) -> Option<Self> {
@@ -432,8 +438,8 @@ mod tests {
 
     #[test]
     fn gain_outside_range_is_rejected() {
-        assert_eq!(Gain::new(-90).map(Gain::get), Some(-90));
-        assert_eq!(Gain::new(-91), None);
+        assert_eq!(Gain::new(-120).map(Gain::get), Some(-120));
+        assert_eq!(Gain::new(-121), None);
         assert_eq!(Gain::new(i8::MIN), None);
     }
 
@@ -451,6 +457,7 @@ mod tests {
             equalizer: Equalizer::Mic,
             band,
             gain: Gain::new(5).unwrap(),
+            frequency_hz: None,
         };
 
         assert_eq!(
