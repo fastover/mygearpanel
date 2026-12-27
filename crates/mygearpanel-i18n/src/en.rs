@@ -152,6 +152,7 @@ pub(crate) const EN: Strings = Strings {
     failure_restore,
     failure_read,
     failure_take_control: "Could not take over the settings of the device.",
+    failure_save: "Could not save the settings on the device.",
     reason_not_connected: "The device is asleep, off or out of range.",
     reason_timed_out: "The device did not answer in time.",
     reason_invalid_value: "The device cannot take this value; nothing was sent.",

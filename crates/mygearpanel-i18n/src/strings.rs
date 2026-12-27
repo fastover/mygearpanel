@@ -363,6 +363,9 @@ pub struct Strings {
     /// A device that connected did not let MyGearPanel set its values: "Could
     /// not take over the settings of the device."
     pub failure_take_control: &'static str,
+    /// Saving pending changes to a device's own memory failed: "Could not save
+    /// the settings on the device."
+    pub failure_save: &'static str,
     /// Why a device failed, after one of the sentences above: "The device
     /// is asleep, off or out of range."
     pub reason_not_connected: &'static str,

@@ -163,6 +163,7 @@ fn failure_text(failure: DeviceFailure, strings: &Strings) -> String {
         FailedAction::Restore => (strings.failure_restore)(setting),
         FailedAction::Read => (strings.failure_read)(setting),
         FailedAction::TakeControl => strings.failure_take_control.to_owned(),
+        FailedAction::Save => strings.failure_save.to_owned(),
     };
     let reason = match failure.reason {
         FailureReason::NotConnected => strings.reason_not_connected,
