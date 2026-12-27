@@ -227,7 +227,6 @@ pub struct SteelSeriesHeadset<T: Transport> {
     connected: bool,
     waiting: bool,
     battery: Option<Battery>,
-    mic_muted: Option<bool>,
     pending_events: VecDeque<DeviceEvent>,
     notes: Vec<String>,
 }
@@ -282,7 +281,6 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             connected: false,
             waiting: true,
             battery: None,
-            mic_muted: None,
             pending_events: VecDeque::new(),
             notes: Vec::new(),
         }
@@ -369,7 +367,6 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             HeadsetNotification::Disconnected => {
                 if self.connected {
                     self.connected = false;
-                    self.mic_muted = None;
                     Some(DeviceEvent::Disconnected)
                 } else {
                     None
@@ -400,10 +397,9 @@ impl<T: Transport> SteelSeriesHeadset<T> {
                 Some(DeviceEvent::Battery(next))
             }
             HeadsetNotification::MicMuted(muted) => {
-                if !self.connected || self.waiting || self.mic_muted == Some(muted) {
+                if !self.connected || self.waiting {
                     return None;
                 }
-                self.mic_muted = Some(muted);
                 Some(DeviceEvent::SettingChanged(Setting::Headset(
                     HeadsetSetting::MicMuted(muted),
                 )))
@@ -517,7 +513,6 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             }
             SettingKind::Headset(HeadsetSettingKind::MicMuted) => {
                 let muted = self.query_mic_muted()?;
-                self.mic_muted = Some(muted);
                 Ok(Some(Setting::Headset(HeadsetSetting::MicMuted(muted))))
             }
             SettingKind::Headset(HeadsetSettingKind::MicSensitivity) => {
@@ -573,7 +568,6 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
-                    self.mic_muted = None;
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(None)
@@ -592,7 +586,6 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
-                    self.mic_muted = None;
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(())
