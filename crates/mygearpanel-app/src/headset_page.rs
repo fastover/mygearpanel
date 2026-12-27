@@ -513,9 +513,12 @@ impl Page<'_> {
         let label = |preset| match preset {
             GamePreset::Custom => strings.preset_custom,
             GamePreset::Signature => strings.preset_signature,
+            GamePreset::Flat => strings.preset_flat,
             GamePreset::Bass => strings.preset_bass,
             GamePreset::BassAndTreble => strings.preset_bass_and_treble,
+            GamePreset::Smiley => strings.preset_smiley,
             GamePreset::Vocal => strings.preset_vocal,
+            GamePreset::Focus => strings.preset_focus,
         };
         let presets = with_custom(offered, current, GamePreset::Custom);
         Some(self.choices(&presets, current, true, label, HeadsetSetting::GamePreset))
@@ -537,9 +540,11 @@ impl Page<'_> {
         let label = |preset| match preset {
             MicPreset::Custom => strings.preset_custom,
             MicPreset::Signature => strings.preset_signature,
+            MicPreset::Flat => strings.preset_flat,
             MicPreset::Full => strings.preset_full,
             MicPreset::Clarity => strings.preset_clear,
             MicPreset::Smooth => strings.preset_smooth,
+            MicPreset::Balanced => strings.preset_balanced,
         };
         let presets = with_custom(offered, current, MicPreset::Custom);
         Some(self.choices(&presets, current, true, label, HeadsetSetting::MicPreset))

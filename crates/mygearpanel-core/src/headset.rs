@@ -408,12 +408,18 @@ pub enum GamePreset {
     Custom,
     /// The sound the maker tuned.
     Signature,
+    /// All bands at 0 dB.
+    Flat,
     /// More bass.
     Bass,
     /// More bass and treble.
     BassAndTreble,
+    /// Boosted bass and treble with scooped midrange ("Smiley").
+    Smiley,
     /// Clearer voices.
     Vocal,
+    /// Highlighted midrange for voices and footsteps ("Focus").
+    Focus,
 }
 
 /// Equalizer preset for the microphone.
@@ -424,12 +430,16 @@ pub enum MicPreset {
     Custom,
     /// The sound the maker tuned.
     Signature,
+    /// All bands at 0 dB.
+    Flat,
     /// A fuller voice.
     Full,
     /// A clearer voice.
     Clarity,
     /// A softer voice.
     Smooth,
+    /// A balanced voice response.
+    Balanced,
 }
 
 #[cfg(test)]

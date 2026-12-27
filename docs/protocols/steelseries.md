@@ -305,8 +305,10 @@ All commands are sent on `ep=0x00` (`wIndex=3`); replies arrive on `ep=0x84`
 - Notes:
   - Byte `[2]` is `0x00` for built-in presets (`"Flat"`, `"#Blud"`,
     `"Balanced"`) and `0x01` after editing bands in GG (`"Flat edited"`).
-  - Observed names: `"Flat"` (`46 6c 61 74`), `"#Blud"` (`23 42 6c 75 64`),
-    `"Balanced"` (`42 61 6c 61 6e 63 65 64`).
+  - Observed names: `"Flat"` (`46 6c 61 74`), `"Bass Boost"`, `"Smiley"`,
+    `"Focus"`, `"#Blud"` (`23 42 6c 75 64`), `"Balanced"`
+    (`42 61 6c 61 6e 63 65 64`), `"Deep Voice"`, `"Clarity High Pitch"`, and
+    `"Flat edited"`.
 - Source: [S4] (**single source**)
 
 #### Equalizer bands read (`0x32`), write (`0x33`) and post-write command (`0x27`)
@@ -322,7 +324,7 @@ Each 6-byte band record:
 | Band offset | Size | Type | Observed values / meaning |
 | ----------- | ---- | ---- | ------------------------- |
 | `0` | 2 | `u16` LE | Frequency in Hz (`32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000` in `Flat`; `31, 62` on mic startup / `Balanced`; `60, 120, 250, 2000, 6000, 8000, 12000` in `#Blud`; `10000` in the last 3 bands of `#Blud`) |
-| `2` | 1 | `u8` | Likely filter type: `0x00` in the unused last 3 bands of `#Blud` (10 kHz, 0 dB); `0x01` in all bands of `Flat`, bands 1–7 of `#Blud`, bands 2–9 of `Balanced`, and GG's edited bands; `0x04` in band 1 of `Balanced`; `0x05` in band 10 of `Balanced` (see Open questions) |
+| `2` | 1 | `u8` | Likely filter type: `0x00` in the unused last 3 bands of `#Blud` (10 kHz, 0 dB); `0x01` in all bands of `Flat`, bands 1–7 of `#Blud`, bands 2–9 of `Bass Boost` / `Smiley` / `Focus` / `Balanced` / `Deep Voice` / `Clarity High Pitch`, and GG's edited bands; `0x04` in band 1 and `0x05` in band 10 of `Bass Boost`, `Smiley`, `Focus`, `Balanced`, `Deep Voice`, and `Clarity High Pitch` (see Open questions) |
 | `3` | 1 | `i8` | Signed gain in tenths of a dB (`-120..=120`, i.e. -12.0 to +12.0 dB): confirmed `0x3C` (+6.0 dB), `0xC4` (-6.0 dB), `0x78` (+12.0 dB), `0x01` (+0.1 dB), `0x00` (0.0 dB), `0x88` (-12.0 dB) |
 | `4` | 2 | `u16` LE | Likely Q factor × 1000: `86 05` (`1414`, ≈ √2 in `Flat` and edited bands), `c3 02` (`707`, ≈ 1/√2 in `#Blud` and `Balanced`), `e8 03` (`1000` in band 4 of `#Blud`) (see Open questions) |
 

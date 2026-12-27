@@ -1,8 +1,8 @@
 //! Pure functions that build and parse SteelSeries HID reports.
 
 use mygearpanel_core::{
-    AutoShutOff, Battery, BluetoothCallAttenuation, Brightness, Equalizer, Error, Gain, Level,
-    MuteLedBrightness, Result, RgbColor,
+    AutoShutOff, Battery, BluetoothCallAttenuation, Brightness, Equalizer, Error, Gain, GamePreset,
+    Level, MicPreset, MuteLedBrightness, Result, RgbColor,
 };
 
 use crate::models::KeyIdRange;
@@ -703,6 +703,27 @@ pub fn decode_headset_eq(
     Ok(bands)
 }
 
+/// Builds the 65-byte equalizer preset name read request (`0xA6 <domain>`) for `MI_03`.
+// [0] report id 0x00  [1] command 0xA6  [2] domain  [3..65] 0x00
+#[must_use]
+pub const fn encode_headset_eq_name_read(equalizer: Equalizer) -> [u8; HEADSET_REPORT_LEN] {
+    let mut report = [0_u8; HEADSET_REPORT_LEN];
+    report[0] = HEADSET_REPORT_ID;
+    report[1] = HEADSET_EQ_NAME_READ_COMMAND;
+    report[2] = eq_domain(equalizer);
+    report
+}
+
+/// Tells whether `report` is a reply to a headset equalizer preset name read (`0xA6 <domain>`).
+// [0] report id 0x00  [1] command 0xA6  [2] domain  [...]
+#[must_use]
+pub fn is_headset_eq_name_reply(report: &[u8], equalizer: Equalizer) -> bool {
+    report.len() >= 3
+        && report[0] == HEADSET_REPORT_ID
+        && report[1] == HEADSET_EQ_NAME_READ_COMMAND
+        && report[2] == eq_domain(equalizer)
+}
+
 /// Builds the 65-byte equalizer preset name write report (`0xA7 <domain> <custom> <ASCII>`) for `MI_03`.
 // [0] 0x00  [1] 0xA7  [2] domain  [3] custom 0|1  [4..65] ASCII name + 0x00 padding
 #[must_use]
@@ -756,6 +777,163 @@ pub const fn encode_headset_eq_commit() -> [u8; HEADSET_REPORT_LEN] {
     report[0] = HEADSET_REPORT_ID;
     report[1] = HEADSET_EQ_COMMIT_COMMAND;
     report
+}
+
+const PRESET_TYPES_FLAT: [u8; HEADSET_EQ_BAND_COUNT] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+const PRESET_TYPES_SHELF: [u8; HEADSET_EQ_BAND_COUNT] = [4, 1, 1, 1, 1, 1, 1, 1, 1, 5];
+const MIC_PRESET_FREQUENCIES: [u16; HEADSET_EQ_BAND_COUNT] =
+    [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const PRESET_Q_FLAT: u16 = 1414;
+const PRESET_Q_MIC: u16 = 707;
+
+fn build_preset_bands(
+    frequencies: [u16; HEADSET_EQ_BAND_COUNT],
+    types: [u8; HEADSET_EQ_BAND_COUNT],
+    gains: [i8; HEADSET_EQ_BAND_COUNT],
+    q_x1000: u16,
+) -> [HeadsetEqBand; HEADSET_EQ_BAND_COUNT] {
+    std::array::from_fn(|index| HeadsetEqBand {
+        frequency_hz: frequencies[index],
+        filter_type: types[index],
+        gain: Gain::new(gains[index]).unwrap_or(Gain::ZERO),
+        q_x1000,
+    })
+}
+
+/// Returns the preset name (`0xA7`) and ten band records (`0x33`) for a
+/// [`GamePreset`] on the Arctis Nova 7 Wireless, or `None` for
+/// [`GamePreset::Custom`].
+///
+/// Curves come from real `1038:22A1` captures (`Flat`, `Bass Boost`, `Smiley`,
+/// `Focus`) recorded in `docs/protocols/captures/steelseries-arctis-nova-7.md`.
+#[must_use]
+pub fn headset_game_preset_spec(
+    preset: GamePreset,
+) -> Option<(&'static str, [HeadsetEqBand; HEADSET_EQ_BAND_COUNT])> {
+    let (name, types, gains) = match preset {
+        GamePreset::Custom
+        | GamePreset::Signature
+        | GamePreset::BassAndTreble
+        | GamePreset::Vocal => return None,
+        GamePreset::Flat => ("Flat", PRESET_TYPES_FLAT, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        GamePreset::Bass => (
+            "Bass Boost",
+            PRESET_TYPES_SHELF,
+            [35, 55, 40, 10, -15, -15, -10, -10, -10, -10],
+        ),
+        GamePreset::Smiley => (
+            "Smiley",
+            PRESET_TYPES_SHELF,
+            [30, 35, 15, -15, -40, -40, -25, 15, 30, 40],
+        ),
+        GamePreset::Focus => (
+            "Focus",
+            PRESET_TYPES_SHELF,
+            [-50, -35, -10, -35, -25, 40, 60, 35, -35, 0],
+        ),
+    };
+    Some((
+        name,
+        build_preset_bands(HEADSET_EQ_FREQUENCIES, types, gains, PRESET_Q_FLAT),
+    ))
+}
+
+/// Returns the preset name (`0xA7`) and ten band records (`0x33`) for a
+/// [`MicPreset`] on the Arctis Nova 7 Wireless, or `None` for
+/// [`MicPreset::Custom`].
+///
+/// Curves come from real `1038:22A1` captures (`Flat`, `Deep Voice`,
+/// `Clarity High Pitch`, `Balanced`) recorded in
+/// `docs/protocols/captures/steelseries-arctis-nova-7.md`.
+#[must_use]
+pub fn headset_mic_preset_spec(
+    preset: MicPreset,
+) -> Option<(&'static str, [HeadsetEqBand; HEADSET_EQ_BAND_COUNT])> {
+    let (name, frequencies, types, gains, q) = match preset {
+        MicPreset::Custom | MicPreset::Signature | MicPreset::Smooth => return None,
+        MicPreset::Flat => (
+            "Flat",
+            HEADSET_EQ_FREQUENCIES,
+            PRESET_TYPES_FLAT,
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            PRESET_Q_FLAT,
+        ),
+        MicPreset::Full => (
+            "Deep Voice",
+            MIC_PRESET_FREQUENCIES,
+            PRESET_TYPES_SHELF,
+            [-120, 40, 40, 30, 0, -30, -10, 0, 0, 0],
+            PRESET_Q_MIC,
+        ),
+        MicPreset::Clarity => (
+            "Clarity High Pitch",
+            MIC_PRESET_FREQUENCIES,
+            PRESET_TYPES_SHELF,
+            [-120, -120, -40, -40, 0, 0, 30, 40, 40, 40],
+            PRESET_Q_MIC,
+        ),
+        MicPreset::Balanced => (
+            "Balanced",
+            MIC_PRESET_FREQUENCIES,
+            PRESET_TYPES_SHELF,
+            [-120, 0, 0, -30, -20, 0, 20, 30, 10, 0],
+            PRESET_Q_MIC,
+        ),
+    };
+    Some((name, build_preset_bands(frequencies, types, gains, q)))
+}
+
+fn eq_bands_match(
+    actual: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT],
+    expected: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT],
+) -> bool {
+    actual.iter().zip(expected).all(|(a, b)| a.gain == b.gain)
+        && (actual
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.frequency_hz == b.frequency_hz)
+            || actual
+                .iter()
+                .zip(MIC_PRESET_FREQUENCIES)
+                .all(|(a, freq)| a.frequency_hz == freq))
+}
+
+/// Matches a decoded 2.4 GHz equalizer band table against the known Arctis Nova
+/// 7 [`GamePreset`] curves, returning [`GamePreset::Custom`] if none match.
+#[must_use]
+pub fn match_headset_game_preset(bands: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]) -> GamePreset {
+    for preset in [
+        GamePreset::Flat,
+        GamePreset::Bass,
+        GamePreset::Smiley,
+        GamePreset::Focus,
+    ] {
+        if let Some((_, expected)) = headset_game_preset_spec(preset)
+            && eq_bands_match(bands, &expected)
+        {
+            return preset;
+        }
+    }
+    GamePreset::Custom
+}
+
+/// Matches a decoded microphone equalizer band table against the known Arctis
+/// Nova 7 [`MicPreset`] curves, returning [`MicPreset::Custom`] if none match.
+#[must_use]
+pub fn match_headset_mic_preset(bands: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]) -> MicPreset {
+    for preset in [
+        MicPreset::Flat,
+        MicPreset::Full,
+        MicPreset::Clarity,
+        MicPreset::Balanced,
+    ] {
+        if let Some((_, expected)) = headset_mic_preset_spec(preset)
+            && eq_bands_match(bands, &expected)
+        {
+            return preset;
+        }
+    }
+    MicPreset::Custom
 }
 
 fn encode_headset_command(command: u8, value: Option<u8>) -> [u8; HEADSET_REPORT_LEN] {
@@ -1362,5 +1540,151 @@ mod tests {
             decode_headset_eq(&invalid_gain, Equalizer::Game),
             Err(Error::Protocol { .. })
         ));
+    }
+
+    #[test]
+    fn headset_game_eq_presets_match_captured_bytes_and_round_trip() {
+        // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Startup readback & Built-in equalizer presets (2026-12-27)
+        let flat_game: [u8; 63] = [
+            0x00, 0x32, 0x00, //
+            0x20, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0x40, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0x7D, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0xFA, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0xF4, 0x01, 0x01, 0x00, 0x86, 0x05, //
+            0xE8, 0x03, 0x01, 0x00, 0x86, 0x05, //
+            0xD0, 0x07, 0x01, 0x00, 0x86, 0x05, //
+            0xA0, 0x0F, 0x01, 0x00, 0x86, 0x05, //
+            0x40, 0x1F, 0x01, 0x00, 0x86, 0x05, //
+            0x80, 0x3E, 0x01, 0x00, 0x86, 0x05, //
+        ];
+        let bass_boost: [u8; 63] = [
+            0x00, 0x32, 0x00, //
+            0x20, 0x00, 0x04, 0x23, 0x86, 0x05, //
+            0x40, 0x00, 0x01, 0x37, 0x86, 0x05, //
+            0x7D, 0x00, 0x01, 0x28, 0x86, 0x05, //
+            0xFA, 0x00, 0x01, 0x0A, 0x86, 0x05, //
+            0xF4, 0x01, 0x01, 0xF1, 0x86, 0x05, //
+            0xE8, 0x03, 0x01, 0xF1, 0x86, 0x05, //
+            0xD0, 0x07, 0x01, 0xF6, 0x86, 0x05, //
+            0xA0, 0x0F, 0x01, 0xF6, 0x86, 0x05, //
+            0x40, 0x1F, 0x01, 0xF6, 0x86, 0x05, //
+            0x80, 0x3E, 0x05, 0xF6, 0x86, 0x05, //
+        ];
+        let smiley: [u8; 63] = [
+            0x00, 0x32, 0x00, //
+            0x20, 0x00, 0x04, 0x1E, 0x86, 0x05, //
+            0x40, 0x00, 0x01, 0x23, 0x86, 0x05, //
+            0x7D, 0x00, 0x01, 0x0F, 0x86, 0x05, //
+            0xFA, 0x00, 0x01, 0xF1, 0x86, 0x05, //
+            0xF4, 0x01, 0x01, 0xD8, 0x86, 0x05, //
+            0xE8, 0x03, 0x01, 0xD8, 0x86, 0x05, //
+            0xD0, 0x07, 0x01, 0xE7, 0x86, 0x05, //
+            0xA0, 0x0F, 0x01, 0x0F, 0x86, 0x05, //
+            0x40, 0x1F, 0x01, 0x1E, 0x86, 0x05, //
+            0x80, 0x3E, 0x05, 0x28, 0x86, 0x05, //
+        ];
+        let focus: [u8; 63] = [
+            0x00, 0x32, 0x00, //
+            0x20, 0x00, 0x04, 0xCE, 0x86, 0x05, //
+            0x40, 0x00, 0x01, 0xDD, 0x86, 0x05, //
+            0x7D, 0x00, 0x01, 0xF6, 0x86, 0x05, //
+            0xFA, 0x00, 0x01, 0xDD, 0x86, 0x05, //
+            0xF4, 0x01, 0x01, 0xE7, 0x86, 0x05, //
+            0xE8, 0x03, 0x01, 0x28, 0x86, 0x05, //
+            0xD0, 0x07, 0x01, 0x3C, 0x86, 0x05, //
+            0xA0, 0x0F, 0x01, 0x23, 0x86, 0x05, //
+            0x40, 0x1F, 0x01, 0xDD, 0x86, 0x05, //
+            0x80, 0x3E, 0x05, 0x00, 0x86, 0x05, //
+        ];
+        for (preset, expected_name, raw) in [
+            (GamePreset::Flat, "Flat", &flat_game),
+            (GamePreset::Bass, "Bass Boost", &bass_boost),
+            (GamePreset::Smiley, "Smiley", &smiley),
+            (GamePreset::Focus, "Focus", &focus),
+        ] {
+            let (name, bands) = headset_game_preset_spec(preset).unwrap();
+            assert_eq!(name, expected_name);
+            let encoded = encode_headset_eq_write(Equalizer::Game, &bands);
+            assert_eq!(&encoded[3..63], &raw[3..63]);
+            let decoded = decode_headset_eq(raw, Equalizer::Game).unwrap();
+            assert_eq!(match_headset_game_preset(&decoded), preset);
+        }
+        assert!(headset_game_preset_spec(GamePreset::Custom).is_none());
+
+        let mut custom = decode_headset_eq(&bass_boost, Equalizer::Game).unwrap();
+        custom[0].gain = Gain::new(15).unwrap();
+        assert_eq!(match_headset_game_preset(&custom), GamePreset::Custom);
+    }
+
+    #[test]
+    fn headset_mic_eq_presets_match_captured_bytes_and_round_trip() {
+        // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Startup readback & Built-in equalizer presets (2026-12-27)
+        let flat_mic: [u8; 63] = [
+            0x00, 0x32, 0x02, //
+            0x20, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0x40, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0x7D, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0xFA, 0x00, 0x01, 0x00, 0x86, 0x05, //
+            0xF4, 0x01, 0x01, 0x00, 0x86, 0x05, //
+            0xE8, 0x03, 0x01, 0x00, 0x86, 0x05, //
+            0xD0, 0x07, 0x01, 0x00, 0x86, 0x05, //
+            0xA0, 0x0F, 0x01, 0x00, 0x86, 0x05, //
+            0x40, 0x1F, 0x01, 0x00, 0x86, 0x05, //
+            0x80, 0x3E, 0x01, 0x00, 0x86, 0x05, //
+        ];
+        let deep_voice: [u8; 63] = [
+            0x00, 0x32, 0x02, //
+            0x1F, 0x00, 0x04, 0x88, 0xC3, 0x02, //
+            0x3E, 0x00, 0x01, 0x28, 0xC3, 0x02, //
+            0x7D, 0x00, 0x01, 0x28, 0xC3, 0x02, //
+            0xFA, 0x00, 0x01, 0x1E, 0xC3, 0x02, //
+            0xF4, 0x01, 0x01, 0x00, 0xC3, 0x02, //
+            0xE8, 0x03, 0x01, 0xE2, 0xC3, 0x02, //
+            0xD0, 0x07, 0x01, 0xF6, 0xC3, 0x02, //
+            0xA0, 0x0F, 0x01, 0x00, 0xC3, 0x02, //
+            0x40, 0x1F, 0x01, 0x00, 0xC3, 0x02, //
+            0x80, 0x3E, 0x05, 0x00, 0xC3, 0x02, //
+        ];
+        let clarity: [u8; 63] = [
+            0x00, 0x32, 0x02, //
+            0x1F, 0x00, 0x04, 0x88, 0xC3, 0x02, //
+            0x3E, 0x00, 0x01, 0x88, 0xC3, 0x02, //
+            0x7D, 0x00, 0x01, 0xD8, 0xC3, 0x02, //
+            0xFA, 0x00, 0x01, 0xD8, 0xC3, 0x02, //
+            0xF4, 0x01, 0x01, 0x00, 0xC3, 0x02, //
+            0xE8, 0x03, 0x01, 0x00, 0xC3, 0x02, //
+            0xD0, 0x07, 0x01, 0x1E, 0xC3, 0x02, //
+            0xA0, 0x0F, 0x01, 0x28, 0xC3, 0x02, //
+            0x40, 0x1F, 0x01, 0x28, 0xC3, 0x02, //
+            0x80, 0x3E, 0x05, 0x28, 0xC3, 0x02, //
+        ];
+        let balanced: [u8; 63] = [
+            0x00, 0x32, 0x02, //
+            0x1F, 0x00, 0x04, 0x88, 0xC3, 0x02, //
+            0x3E, 0x00, 0x01, 0x00, 0xC3, 0x02, //
+            0x7D, 0x00, 0x01, 0x00, 0xC3, 0x02, //
+            0xFA, 0x00, 0x01, 0xE2, 0xC3, 0x02, //
+            0xF4, 0x01, 0x01, 0xEC, 0xC3, 0x02, //
+            0xE8, 0x03, 0x01, 0x00, 0xC3, 0x02, //
+            0xD0, 0x07, 0x01, 0x14, 0xC3, 0x02, //
+            0xA0, 0x0F, 0x01, 0x1E, 0xC3, 0x02, //
+            0x40, 0x1F, 0x01, 0x0A, 0xC3, 0x02, //
+            0x80, 0x3E, 0x05, 0x00, 0xC3, 0x02, //
+        ];
+        for (preset, expected_name, raw) in [
+            (MicPreset::Flat, "Flat", &flat_mic),
+            (MicPreset::Full, "Deep Voice", &deep_voice),
+            (MicPreset::Clarity, "Clarity High Pitch", &clarity),
+            (MicPreset::Balanced, "Balanced", &balanced),
+        ] {
+            let (name, bands) = headset_mic_preset_spec(preset).unwrap();
+            assert_eq!(name, expected_name);
+            let encoded = encode_headset_eq_write(Equalizer::Mic, &bands);
+            assert_eq!(&encoded[3..63], &raw[3..63]);
+            let decoded = decode_headset_eq(raw, Equalizer::Mic).unwrap();
+            assert_eq!(match_headset_mic_preset(&decoded), preset);
+        }
+        assert!(headset_mic_preset_spec(MicPreset::Custom).is_none());
     }
 }

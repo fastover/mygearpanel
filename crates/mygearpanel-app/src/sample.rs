@@ -694,9 +694,14 @@ fn headset_simple(connection: Option<Connection>) -> DeviceView {
         Setting::Headset(HeadsetSetting::BluetoothCallAttenuation(
             BluetoothCallAttenuation::Lower12Db,
         )),
+        Setting::Headset(HeadsetSetting::GamePreset(GamePreset::Bass)),
+        Setting::Headset(HeadsetSetting::MicPreset(MicPreset::Balanced)),
     ];
     for (equalizer, gains) in [
-        (Equalizer::Game, [60_i8, 30, 10, 0, 0, 20, 20, 20, 40, 0]),
+        (
+            Equalizer::Game,
+            [35_i8, 55, 40, 10, -15, -15, -10, -10, -10, -10],
+        ),
         (Equalizer::Mic, [-120_i8, 0, 0, -30, -20, 0, 20, 30, 10, 0]),
     ] {
         for (band, tenths) in Band::all().zip(gains) {
@@ -740,13 +745,23 @@ fn headset_simple(connection: Option<Connection>) -> DeviceView {
                     equalizer: Equalizer::Game,
                     frequencies: NOVA7_FREQUENCIES,
                     max_gain: NOVA7_MAX_GAIN,
-                    presets: mygearpanel_core::EqualizerPresets::Game(Vec::new()),
+                    presets: mygearpanel_core::EqualizerPresets::Game(vec![
+                        GamePreset::Flat,
+                        GamePreset::Bass,
+                        GamePreset::Smiley,
+                        GamePreset::Focus,
+                    ]),
                 },
                 mygearpanel_core::EqualizerSpec {
                     equalizer: Equalizer::Mic,
                     frequencies: NOVA7_FREQUENCIES,
                     max_gain: NOVA7_MAX_GAIN,
-                    presets: mygearpanel_core::EqualizerPresets::Mic(Vec::new()),
+                    presets: mygearpanel_core::EqualizerPresets::Mic(vec![
+                        MicPreset::Flat,
+                        MicPreset::Full,
+                        MicPreset::Clarity,
+                        MicPreset::Balanced,
+                    ]),
                 },
             ],
         },

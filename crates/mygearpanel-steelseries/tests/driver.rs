@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use mygearpanel_core::{
     AutoShutOff, Band, Battery, BluetoothCallAttenuation, Brightness, Connection, Device,
-    DeviceEvent, Dpi, Equalizer, Error, Gain, HeadsetSetting, HeadsetSettingKind, Level, Lighting,
-    MockTransport, MuteLedBrightness, Result, RgbColor, Setting, SettingKind, Transport,
-    WaitHandle,
+    DeviceEvent, Dpi, Equalizer, Error, Gain, GamePreset, HeadsetSetting, HeadsetSettingKind,
+    Level, Lighting, MicPreset, MockTransport, MuteLedBrightness, Result, RgbColor, Setting,
+    SettingKind, Transport, WaitHandle,
 };
 use mygearpanel_steelseries::{
     DIRECT_LIGHTING_REPORT_LEN, HEADSET_REPORT_LEN, MODELS, OLED_PIXELS_LEN, OLED_REPORT_LEN,
@@ -352,7 +352,7 @@ fn headset_connect_online_reads_battery_and_skips_chatmix_jitter() {
     assert_eq!(headset.connection(), Connection::Wireless);
     assert_eq!(headset.info().name, "Arctis Nova 7 Wireless");
     assert_eq!(headset.info().product_id, 0x22A1);
-    assert_eq!(headset.supported_settings().len(), 28);
+    assert_eq!(headset.supported_settings().len(), 30);
     assert_eq!(
         &headset.supported_settings()[..8],
         [
@@ -503,6 +503,24 @@ fn headset_rejects_apply_and_read_without_writing() {
         headset.apply(Setting::Headset(HeadsetSetting::MicMuted(true))),
         Err(Error::InvalidValue {
             setting: SettingKind::Headset(HeadsetSettingKind::MicMuted),
+            ..
+        })
+    ));
+    assert!(matches!(
+        headset.apply(Setting::Headset(HeadsetSetting::GamePreset(
+            GamePreset::Custom
+        ))),
+        Err(Error::InvalidValue {
+            setting: SettingKind::Headset(HeadsetSettingKind::GamePreset),
+            ..
+        })
+    ));
+    assert!(matches!(
+        headset.apply(Setting::Headset(HeadsetSetting::MicPreset(
+            MicPreset::Custom
+        ))),
+        Err(Error::InvalidValue {
+            setting: SettingKind::Headset(HeadsetSettingKind::MicPreset),
             ..
         })
     ));
@@ -1023,4 +1041,109 @@ fn headset_apply_eq_enables_disabled_band_and_preserves_other_nine_bands() {
         &eq_write[3 + 8 * 6..3 + 10 * 6],
         &blud_game[3 + 8 * 6..3 + 10 * 6]
     );
+}
+
+#[test]
+fn headset_reads_and_applies_game_and_mic_presets() {
+    let transport = ScriptedMock::with_replies([
+        vec![
+            0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x00,
+        ],
+        FLAT_GAME_EQ.to_vec(),
+        BALANCED_MIC_EQ.to_vec(),
+    ]);
+    let mut headset = SteelSeriesHeadset::connect(transport.clone(), &MODELS[1]).unwrap();
+
+    // Reading band 0 then the preset reuses the single 0x32 query.
+    let _ = headset
+        .read(SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
+            Equalizer::Game,
+            Band::all().next().unwrap(),
+        )))
+        .unwrap();
+    assert_eq!(
+        headset
+            .read(SettingKind::Headset(HeadsetSettingKind::GamePreset))
+            .unwrap(),
+        Some(Setting::Headset(HeadsetSetting::GamePreset(
+            GamePreset::Flat
+        )))
+    );
+    assert_eq!(
+        headset
+            .read(SettingKind::Headset(HeadsetSettingKind::MicPreset))
+            .unwrap(),
+        Some(Setting::Headset(HeadsetSetting::MicPreset(
+            MicPreset::Balanced
+        )))
+    );
+    assert_eq!(transport.written().len(), 3);
+
+    headset
+        .apply(Setting::Headset(HeadsetSetting::GamePreset(
+            GamePreset::Bass,
+        )))
+        .unwrap();
+    headset
+        .apply(Setting::Headset(HeadsetSetting::MicPreset(
+            MicPreset::Clarity,
+        )))
+        .unwrap();
+
+    let written = transport.written();
+    assert_eq!(written.len(), 11);
+    assert_eq!(
+        &written[3][..14],
+        &[
+            0x00, 0xA7, 0x00, 0x00, b'B', b'a', b's', b's', b' ', b'B', b'o', b'o', b's', b't'
+        ]
+    );
+    assert_eq!(
+        &written[4][..9],
+        &[0x00, 0x33, 0x00, 0x20, 0x00, 0x04, 0x23, 0x86, 0x05]
+    );
+    assert_eq!(&written[5][..2], &[0x00, 0x27]);
+    assert_eq!(&written[6][..2], &[0x00, 0x09]);
+
+    assert_eq!(&written[7][..4], &[0x00, 0xA7, 0x02, 0x00]);
+    assert_eq!(&written[7][4..22], b"Clarity High Pitch");
+    assert_eq!(
+        &written[8][..9],
+        &[0x00, 0x33, 0x02, 0x1F, 0x00, 0x04, 0x88, 0xC3, 0x02]
+    );
+    assert_eq!(&written[9][..2], &[0x00, 0x27]);
+    assert_eq!(&written[10][..2], &[0x00, 0x09]);
+}
+
+#[test]
+fn headset_backup_reads_both_equalizer_names_and_band_tables() {
+    let transport = ScriptedMock::with_replies([
+        vec![
+            0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x00,
+        ],
+        vec![0x00, 0xA6, 0x00, 0x00, b'F', b'l', b'a', b't'],
+        FLAT_GAME_EQ.to_vec(),
+        vec![
+            0x00, 0xA6, 0x02, 0x00, b'B', b'a', b'l', b'a', b'n', b'c', b'e', b'd',
+        ],
+        BALANCED_MIC_EQ.to_vec(),
+    ]);
+    let mut headset = SteelSeriesHeadset::connect(transport.clone(), &MODELS[1]).unwrap();
+
+    assert!(headset.has_backup());
+    let text = headset.backup().unwrap().unwrap();
+    assert!(mygearpanel_core::is_whole_backup(
+        text.as_bytes(),
+        headset.info()
+    ));
+    assert!(text.contains("game_eq_name"));
+    assert!(text.contains("game_eq_bands"));
+    assert!(text.contains("mic_eq_name"));
+    assert!(text.contains("mic_eq_bands"));
+    let written = transport.written();
+    assert_eq!(written.len(), 5);
+    assert_eq!(&written[1][..3], &[0x00, 0xA6, 0x00]);
+    assert_eq!(&written[2][..3], &[0x00, 0x32, 0x00]);
+    assert_eq!(&written[3][..3], &[0x00, 0xA6, 0x02]);
+    assert_eq!(&written[4][..3], &[0x00, 0x32, 0x02]);
 }

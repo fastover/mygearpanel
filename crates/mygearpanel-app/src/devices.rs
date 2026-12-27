@@ -14995,7 +14995,7 @@ mod tests {
                 frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
                 max_gain: 90,
                 presets: mygearpanel_core::EqualizerPresets::Game(vec![
-                    mygearpanel_core::GamePreset::Signature,
+                    mygearpanel_core::GamePreset::Flat,
                     mygearpanel_core::GamePreset::Bass,
                 ]),
             }],
@@ -15033,7 +15033,7 @@ mod tests {
         assert!(matches!(
             check(
                 Setting::Headset(HeadsetSetting::GamePreset(
-                    mygearpanel_core::GamePreset::Vocal
+                    mygearpanel_core::GamePreset::Signature
                 )),
                 &capabilities,
                 &[preset_kind],
@@ -15043,7 +15043,7 @@ mod tests {
         assert!(
             check(
                 Setting::Headset(HeadsetSetting::GamePreset(
-                    mygearpanel_core::GamePreset::Signature
+                    mygearpanel_core::GamePreset::Flat
                 )),
                 &capabilities,
                 &[preset_kind],
