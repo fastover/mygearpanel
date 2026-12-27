@@ -212,18 +212,26 @@ pub struct Strings {
     pub equalizer: &'static str,
     /// Equalizer preset with the sound its maker tuned; a name, not translated.
     pub preset_signature: &'static str,
+    /// Flat equalizer preset (all bands at 0 dB).
+    pub preset_flat: &'static str,
     /// Equalizer preset for the game sound: "Bass".
     pub preset_bass: &'static str,
     /// Equalizer preset for the game sound: "Bass and treble".
     pub preset_bass_and_treble: &'static str,
+    /// V-shaped equalizer preset for the game sound: "Smiley".
+    pub preset_smiley: &'static str,
     /// Equalizer preset for the game sound: "Voices".
     pub preset_vocal: &'static str,
+    /// Midrange-focused equalizer preset for the game sound: "Focus".
+    pub preset_focus: &'static str,
     /// Equalizer preset for the microphone: "Full".
     pub preset_full: &'static str,
     /// Equalizer preset for the microphone: "Clear".
     pub preset_clear: &'static str,
     /// Equalizer preset for the microphone: "Smooth".
     pub preset_smooth: &'static str,
+    /// Equalizer preset for the microphone: "Balanced".
+    pub preset_balanced: &'static str,
     /// Shown as the preset when the user set the bands: "Custom".
     pub preset_custom: &'static str,
     /// Gain of an equalizer band, given in tenths of a decibel: "+3.5".

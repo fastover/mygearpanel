@@ -201,8 +201,10 @@ pub(crate) fn encode_value(setting: HeadsetSetting) -> Option<i16> {
         // The headset chooses "custom" itself when a band is changed, and the
         // microphone is muted by moving it.
         HeadsetSetting::MicMuted(_)
-        | HeadsetSetting::GamePreset(GamePreset::Custom)
-        | HeadsetSetting::MicPreset(MicPreset::Custom)
+        | HeadsetSetting::GamePreset(
+            GamePreset::Custom | GamePreset::Flat | GamePreset::Smiley | GamePreset::Focus,
+        )
+        | HeadsetSetting::MicPreset(MicPreset::Custom | MicPreset::Flat | MicPreset::Balanced)
         | HeadsetSetting::VolumeLimiter(_)
         | HeadsetSetting::MuteLedBrightness(_)
         | HeadsetSetting::BluetoothOnPowerUp(_)

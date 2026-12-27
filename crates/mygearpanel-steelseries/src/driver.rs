@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use mygearpanel_core::{
     Band, Battery, Brightness, Capabilities, Connection, Device, DeviceEvent, DeviceInfo,
-    Equalizer, EqualizerPresets, EqualizerSpec, Error, HeadsetSetting, HeadsetSettingKind,
-    KeyboardLayout, Lighting, Result, Setting, SettingKind, Transport, WaitHandle,
+    Equalizer, EqualizerPresets, EqualizerSpec, Error, GamePreset, HeadsetSetting,
+    HeadsetSettingKind, KeyboardLayout, Lighting, MicPreset, Result, Setting, SettingKind,
+    Transport, WaitHandle, backup_text,
 };
 
 use crate::models::{KeyIdRange, Model};
@@ -19,12 +20,14 @@ use crate::protocol::{
     decode_headset_eq, decode_headset_mic_muted, decode_headset_notification, decode_headset_power,
     decode_headset_status, encode_direct_lighting, encode_headset_audio_read,
     encode_headset_auto_shut_off, encode_headset_bluetooth_call_attenuation,
-    encode_headset_bluetooth_on_power_up, encode_headset_eq_commit, encode_headset_eq_name_write,
-    encode_headset_eq_read, encode_headset_eq_write, encode_headset_mic_volume,
-    encode_headset_mute_led, encode_headset_power_read, encode_headset_save,
-    encode_headset_sidetone, encode_headset_status_request, encode_headset_volume_limiter,
-    encode_oled_frame, encode_onboard_lighting, is_headset_audio_reply, is_headset_eq_reply,
-    is_headset_power_reply, is_headset_status_reply,
+    encode_headset_bluetooth_on_power_up, encode_headset_eq_commit, encode_headset_eq_name_read,
+    encode_headset_eq_name_write, encode_headset_eq_read, encode_headset_eq_write,
+    encode_headset_mic_volume, encode_headset_mute_led, encode_headset_power_read,
+    encode_headset_save, encode_headset_sidetone, encode_headset_status_request,
+    encode_headset_volume_limiter, encode_oled_frame, encode_onboard_lighting,
+    headset_game_preset_spec, headset_mic_preset_spec, is_headset_audio_reply,
+    is_headset_eq_name_reply, is_headset_eq_reply, is_headset_power_reply, is_headset_status_reply,
+    match_headset_game_preset, match_headset_mic_preset,
 };
 
 /// How long to wait for a `0xB0`, `0x20`, `0x32`, or `0xA0` reply from the Arctis Nova 7 transmitter.
@@ -52,12 +55,16 @@ const HEADSET_BASE_SETTINGS: &[SettingKind] = &[
 
 fn headset_supported_settings() -> Vec<SettingKind> {
     let mut supported = HEADSET_BASE_SETTINGS.to_vec();
-    for equalizer in [Equalizer::Game, Equalizer::Mic] {
+    for (equalizer, preset) in [
+        (Equalizer::Game, HeadsetSettingKind::GamePreset),
+        (Equalizer::Mic, HeadsetSettingKind::MicPreset),
+    ] {
         for band in Band::all() {
             supported.push(SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
                 equalizer, band,
             )));
         }
+        supported.push(SettingKind::Headset(preset));
     }
     supported
 }
@@ -385,6 +392,23 @@ impl<T: Transport> SteelSeriesHeadset<T> {
         decode_headset_eq(&buf[..len], equalizer)
     }
 
+    /// Sends `0xA6 <domain>` and returns the raw preset name reply payload.
+    fn query_eq_name_raw(&mut self, equalizer: Equalizer) -> Result<Vec<u8>> {
+        let request = encode_headset_eq_name_read(equalizer);
+        let (buf, len) = self.query_reply(&request, |report| {
+            is_headset_eq_name_reply(report, equalizer)
+        })?;
+        Ok(buf[1..len].to_vec())
+    }
+
+    /// Sends `0x32 <domain>` and returns the raw equalizer bands reply payload.
+    fn query_eq_raw(&mut self, equalizer: Equalizer) -> Result<Vec<u8>> {
+        let request = encode_headset_eq_read(equalizer);
+        let (buf, len) =
+            self.query_reply(&request, |report| is_headset_eq_reply(report, equalizer))?;
+        Ok(buf[1..len].to_vec())
+    }
+
     fn eq_slot_mut(
         &mut self,
         equalizer: Equalizer,
@@ -398,6 +422,39 @@ impl<T: Transport> SteelSeriesHeadset<T> {
     fn clear_eq_cache(&mut self) {
         self.game_eq = None;
         self.mic_eq = None;
+    }
+
+    fn read_eq_cached(
+        &mut self,
+        equalizer: Equalizer,
+        force_query: bool,
+    ) -> Result<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]> {
+        if !force_query && let Some(cached) = *self.eq_slot_mut(equalizer) {
+            return Ok(cached);
+        }
+        let fresh = self.query_eq(equalizer)?;
+        *self.eq_slot_mut(equalizer) = Some(fresh);
+        Ok(fresh)
+    }
+
+    fn write_eq(
+        &mut self,
+        equalizer: Equalizer,
+        custom: bool,
+        name: &str,
+        bands: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT],
+    ) -> Result<()> {
+        if self.waiting || !self.connected {
+            return Err(Error::Disconnected);
+        }
+        self.transport
+            .write(&encode_headset_eq_name_write(equalizer, custom, name))?;
+        self.transport
+            .write(&encode_headset_eq_write(equalizer, bands))?;
+        self.transport.write(&encode_headset_eq_commit())?;
+        self.transport.write(&encode_headset_save())?;
+        *self.eq_slot_mut(equalizer) = None;
+        Ok(())
     }
 
     /// Updates internal state from a decoded `MI_05` notification and returns
@@ -486,6 +543,29 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
         true
     }
 
+    fn has_backup(&self) -> bool {
+        true
+    }
+
+    fn backup(&mut self) -> Result<Option<String>> {
+        if self.waiting || !self.connected {
+            return Err(Error::Disconnected);
+        }
+        let game_name = self.query_eq_name_raw(Equalizer::Game)?;
+        let game_bands = self.query_eq_raw(Equalizer::Game)?;
+        let mic_name = self.query_eq_name_raw(Equalizer::Mic)?;
+        let mic_bands = self.query_eq_raw(Equalizer::Mic)?;
+        Ok(Some(backup_text(
+            &self.info,
+            &[
+                ("game_eq_name", game_name),
+                ("game_eq_bands", game_bands),
+                ("mic_eq_name", mic_name),
+                ("mic_eq_bands", mic_bands),
+            ],
+        )))
+    }
+
     fn apply(&mut self, setting: Setting) -> Result<()> {
         let report = match setting {
             Setting::Headset(HeadsetSetting::VolumeLimiter(enabled)) => {
@@ -524,14 +604,25 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                 if target.filter_type == 0x00 && gain.get() != 0 {
                     target.filter_type = 0x01;
                 }
-                self.transport
-                    .write(&encode_headset_eq_name_write(equalizer, true, "Custom"))?;
-                self.transport
-                    .write(&encode_headset_eq_write(equalizer, &bands))?;
-                self.transport.write(&encode_headset_eq_commit())?;
-                self.transport.write(&encode_headset_save())?;
-                *self.eq_slot_mut(equalizer) = None;
-                return Ok(());
+                return self.write_eq(equalizer, true, "Custom", &bands);
+            }
+            Setting::Headset(HeadsetSetting::GamePreset(preset)) => {
+                let Some((name, bands)) = headset_game_preset_spec(preset) else {
+                    return Err(Error::InvalidValue {
+                        setting: setting.kind(),
+                        reason: "the headset chooses Custom when a band is changed".to_owned(),
+                    });
+                };
+                return self.write_eq(Equalizer::Game, false, name, &bands);
+            }
+            Setting::Headset(HeadsetSetting::MicPreset(preset)) => {
+                let Some((name, bands)) = headset_mic_preset_spec(preset) else {
+                    return Err(Error::InvalidValue {
+                        setting: setting.kind(),
+                        reason: "the headset chooses Custom when a band is changed".to_owned(),
+                    });
+                };
+                return self.write_eq(Equalizer::Mic, false, name, &bands);
             }
             Setting::Headset(HeadsetSetting::MicMuted(_)) => {
                 return Err(Error::InvalidValue {
@@ -573,13 +664,23 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                     equalizer: Equalizer::Game,
                     frequencies: HEADSET_EQ_FREQUENCIES,
                     max_gain: HEADSET_MAX_EQ_GAIN,
-                    presets: EqualizerPresets::Game(Vec::new()),
+                    presets: EqualizerPresets::Game(vec![
+                        GamePreset::Flat,
+                        GamePreset::Bass,
+                        GamePreset::Smiley,
+                        GamePreset::Focus,
+                    ]),
                 },
                 EqualizerSpec {
                     equalizer: Equalizer::Mic,
                     frequencies: HEADSET_EQ_FREQUENCIES,
                     max_gain: HEADSET_MAX_EQ_GAIN,
-                    presets: EqualizerPresets::Mic(Vec::new()),
+                    presets: EqualizerPresets::Mic(vec![
+                        MicPreset::Flat,
+                        MicPreset::Full,
+                        MicPreset::Clarity,
+                        MicPreset::Balanced,
+                    ]),
                 },
             ],
         })
@@ -594,14 +695,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
         }
         match kind {
             SettingKind::Headset(HeadsetSettingKind::EqualizerBand(equalizer, band)) => {
-                let bands = match (band.index(), *self.eq_slot_mut(equalizer)) {
-                    (0, _) | (_, None) => {
-                        let fresh = self.query_eq(equalizer)?;
-                        *self.eq_slot_mut(equalizer) = Some(fresh);
-                        fresh
-                    }
-                    (_, Some(cached)) => cached,
-                };
+                let bands = self.read_eq_cached(equalizer, band.index() == 0)?;
                 let record = bands[usize::from(band.index())];
                 Ok(Some(Setting::Headset(HeadsetSetting::EqualizerBand {
                     equalizer,
@@ -609,6 +703,18 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                     gain: record.gain,
                     frequency_hz: Some(record.frequency_hz),
                 })))
+            }
+            SettingKind::Headset(HeadsetSettingKind::GamePreset) => {
+                let bands = self.read_eq_cached(Equalizer::Game, false)?;
+                Ok(Some(Setting::Headset(HeadsetSetting::GamePreset(
+                    match_headset_game_preset(&bands),
+                ))))
+            }
+            SettingKind::Headset(HeadsetSettingKind::MicPreset) => {
+                let bands = self.read_eq_cached(Equalizer::Mic, false)?;
+                Ok(Some(Setting::Headset(HeadsetSetting::MicPreset(
+                    match_headset_mic_preset(&bands),
+                ))))
             }
             SettingKind::Headset(HeadsetSettingKind::VolumeLimiter) => {
                 let audio = self.query_audio()?;

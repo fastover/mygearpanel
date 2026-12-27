@@ -407,7 +407,7 @@ still to be done by hand.
     turns connected and shows its battery level, taskbar widget, and its
     onboard Sound, Microphone and Device settings. Change volume limiter,
     microphone sensitivity, microphone monitoring (sidetone), game and
-    microphone 10-band equalizers (±12 dB), auto shut-off,
+    microphone 10-band equalizers (±12 dB) and presets, auto shut-off,
     mute light brightness, Bluetooth on power-up and Bluetooth call audio: each
     change takes effect and stays after switching the headset off and back on.
     Press the microphone mute button on the headset: the badge "Muted" on the
@@ -565,5 +565,5 @@ owner's desktop with a real mouse. "Not yet run" marks what is left.
 | 41 Maximized window | owner, 2026-12-26: the maximized window looks good; the other steps: not yet run |
 | 42 Locked desktop with the Corsair K100 RGB | not yet run |
 | 43 Battery history | not yet run |
-| 44 SteelSeries Arctis Nova 7 Wireless | contributor's desktop (`1038:22A1`), 2026-12-26: OK, live connection state, battery, volume limiter, microphone sensitivity/monitoring, auto shut-off, mute light (Off/Low/Medium/High), Bluetooth on power-up and call attenuation verified; 2026-12-27: live microphone mute badge, volume limiter power-cycle persistence, and 10-band ±12 dB game/microphone equalizers verified |
+| 44 SteelSeries Arctis Nova 7 Wireless | contributor's desktop (`1038:22A1`), 2026-12-26: OK, live connection state, battery, volume limiter, microphone sensitivity/monitoring, auto shut-off, mute light (Off/Low/Medium/High), Bluetooth on power-up and call attenuation verified; 2026-12-27: live microphone mute badge, volume limiter power-cycle persistence, and 10-band ±12 dB game/microphone equalizers and presets verified |
 | 45 Dark Project ALU104 Onionite | owner's desktop (white, `0C45:FEFE` and `0C45:80CC`), 2026-12-27: OK, receiver plugged in while running, start while it does not answer, sleep and wake, sleep time over both connections, backup file, receiver to cable and back; the light: all 19 effects in the rainbow, directions except "Flowing" left, speeds 1, 3 and 5, one color, off and a restart, the steps of the brightness also with Fn, falling asleep after the light was followed, effect and color on the cable; not yet run: the other effects in one color, key colors, raising the light with Fn after it was switched off in the app, session locked, sleep switched off, Bluetooth, start without a battery history |

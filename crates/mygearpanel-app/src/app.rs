@@ -3459,6 +3459,42 @@ mod tests {
     }
 
     #[test]
+    fn headset_page_shows_only_the_presets_declared_by_each_headset() {
+        let mut stealth = Model::new(
+            Page::Main,
+            Language::English,
+            Vec::new(),
+            Preferences::default(),
+        );
+        update(
+            &mut stealth,
+            Msg::DevicesChanged(crate::sample::devices_in(SampleState::Headset)),
+        );
+        let stealth_texts = content_texts(&stealth);
+        assert!(stealth_texts.iter().any(|text| text == "Signature"));
+        assert!(stealth_texts.iter().any(|text| text == "Voices"));
+        assert!(!stealth_texts.iter().any(|text| text == "Flat"));
+        assert!(!stealth_texts.iter().any(|text| text == "Focus"));
+
+        let mut nova = Model::new(
+            Page::Main,
+            Language::English,
+            Vec::new(),
+            Preferences::default(),
+        );
+        update(
+            &mut nova,
+            Msg::DevicesChanged(crate::sample::devices_in(SampleState::HeadsetSimple)),
+        );
+        let nova_texts = content_texts(&nova);
+        assert!(nova_texts.iter().any(|text| text == "Flat"));
+        assert!(nova_texts.iter().any(|text| text == "Smiley"));
+        assert!(nova_texts.iter().any(|text| text == "Focus"));
+        assert!(!nova_texts.iter().any(|text| text == "Signature"));
+        assert!(!nova_texts.iter().any(|text| text == "Voices"));
+    }
+
+    #[test]
     fn view_headset_custom_preset_shows_only_while_chosen_and_sends_nothing() {
         let (mut model, mut headset) = model_with_headset(DeviceTab::Sound);
         let custom = Setting::Headset(HeadsetSetting::GamePreset(GamePreset::Custom));
