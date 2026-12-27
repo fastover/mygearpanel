@@ -5,9 +5,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use mygearpanel_core::{
-    AutoShutOff, Battery, BluetoothCallAttenuation, Brightness, Connection, Device, DeviceEvent,
-    Dpi, Error, HeadsetSetting, HeadsetSettingKind, Level, Lighting, MockTransport,
-    MuteLedBrightness, Result, RgbColor, Setting, SettingKind, Transport, WaitHandle,
+    AutoShutOff, Band, Battery, BluetoothCallAttenuation, Brightness, Connection, Device,
+    DeviceEvent, Dpi, Equalizer, Error, Gain, HeadsetSetting, HeadsetSettingKind, Level, Lighting,
+    MockTransport, MuteLedBrightness, Result, RgbColor, Setting, SettingKind, Transport,
+    WaitHandle,
 };
 use mygearpanel_steelseries::{
     DIRECT_LIGHTING_REPORT_LEN, HEADSET_REPORT_LEN, MODELS, OLED_PIXELS_LEN, OLED_REPORT_LEN,
@@ -351,8 +352,9 @@ fn headset_connect_online_reads_battery_and_skips_chatmix_jitter() {
     assert_eq!(headset.connection(), Connection::Wireless);
     assert_eq!(headset.info().name, "Arctis Nova 7 Wireless");
     assert_eq!(headset.info().product_id, 0x22A1);
+    assert_eq!(headset.supported_settings().len(), 28);
     assert_eq!(
-        headset.supported_settings(),
+        &headset.supported_settings()[..8],
         [
             SettingKind::Headset(HeadsetSettingKind::VolumeLimiter),
             SettingKind::Headset(HeadsetSettingKind::MicMuted),
@@ -364,6 +366,12 @@ fn headset_connect_online_reads_battery_and_skips_chatmix_jitter() {
             SettingKind::Headset(HeadsetSettingKind::BluetoothCallAttenuation),
         ]
     );
+    assert!(headset.supported_settings().contains(&SettingKind::Headset(
+        HeadsetSettingKind::EqualizerBand(Equalizer::Game, Band::all().next().unwrap(),)
+    )));
+    assert!(headset.supported_settings().contains(&SettingKind::Headset(
+        HeadsetSettingKind::EqualizerBand(Equalizer::Mic, Band::all().last().unwrap(),)
+    )));
     assert!(headset.keeps_settings());
     assert!(!headset.reports_waking());
     assert!(headset.capabilities().unwrap().battery);
@@ -847,4 +855,172 @@ fn headset_take_control_queues_disconnected_and_propagates_timeout() {
         Some(DeviceEvent::Disconnected)
     );
     assert!(matches!(headset.take_control(), Err(Error::Timeout)));
+}
+
+// capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Startup readback (32 00) & Settings writes (Balanced 32 02)
+const FLAT_GAME_EQ: [u8; 63] = [
+    0x00, 0x32, 0x00, //
+    0x20, 0x00, 0x01, 0x00, 0x86, 0x05, //
+    0x40, 0x00, 0x01, 0x00, 0x86, 0x05, //
+    0x7D, 0x00, 0x01, 0x00, 0x86, 0x05, //
+    0xFA, 0x00, 0x01, 0x00, 0x86, 0x05, //
+    0xF4, 0x01, 0x01, 0x00, 0x86, 0x05, //
+    0xE8, 0x03, 0x01, 0x00, 0x86, 0x05, //
+    0xD0, 0x07, 0x01, 0x00, 0x86, 0x05, //
+    0xA0, 0x0F, 0x01, 0x00, 0x86, 0x05, //
+    0x40, 0x1F, 0x01, 0x00, 0x86, 0x05, //
+    0x80, 0x3E, 0x01, 0x00, 0x86, 0x05, //
+];
+
+const BALANCED_MIC_EQ: [u8; 63] = [
+    0x00, 0x32, 0x02, //
+    0x1F, 0x00, 0x04, 0x88, 0xC3, 0x02, // -12.0 dB
+    0x3E, 0x00, 0x01, 0x00, 0xC3, 0x02, //
+    0x7D, 0x00, 0x01, 0x00, 0xC3, 0x02, //
+    0xFA, 0x00, 0x01, 0xE2, 0xC3, 0x02, // -3.0 dB
+    0xF4, 0x01, 0x01, 0xEC, 0xC3, 0x02, // -2.0 dB
+    0xE8, 0x03, 0x01, 0x00, 0xC3, 0x02, //
+    0xD0, 0x07, 0x01, 0x14, 0xC3, 0x02, // +2.0 dB
+    0xA0, 0x0F, 0x01, 0x1E, 0xC3, 0x02, // +3.0 dB
+    0x40, 0x1F, 0x01, 0x0A, 0xC3, 0x02, // +1.0 dB
+    0x80, 0x3E, 0x05, 0x00, 0xC3, 0x02, //
+];
+
+#[test]
+fn headset_reads_ten_eq_bands_from_one_query_and_applies_single_band() {
+    let transport = ScriptedMock::with_replies([
+        vec![
+            0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x00,
+        ],
+        FLAT_GAME_EQ.to_vec(),
+        BALANCED_MIC_EQ.to_vec(),
+        FLAT_GAME_EQ.to_vec(),
+    ]);
+    let mut headset = SteelSeriesHeadset::connect(transport.clone(), &MODELS[1]).unwrap();
+
+    let flat_freqs = [32_u16, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    for (band, freq) in Band::all().zip(flat_freqs) {
+        assert_eq!(
+            headset
+                .read(SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
+                    Equalizer::Game,
+                    band
+                )))
+                .unwrap(),
+            Some(Setting::Headset(HeadsetSetting::EqualizerBand {
+                equalizer: Equalizer::Game,
+                band,
+                gain: Gain::new(0).unwrap(),
+                frequency_hz: Some(freq),
+            }))
+        );
+    }
+    let expected_mic: [(u16, i8); 10] = [
+        (31, -120),
+        (62, 0),
+        (125, 0),
+        (250, -30),
+        (500, -20),
+        (1000, 0),
+        (2000, 20),
+        (4000, 30),
+        (8000, 10),
+        (16000, 0),
+    ];
+    for (band, (freq, tenths)) in Band::all().zip(expected_mic) {
+        assert_eq!(
+            headset
+                .read(SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
+                    Equalizer::Mic,
+                    band
+                )))
+                .unwrap(),
+            Some(Setting::Headset(HeadsetSetting::EqualizerBand {
+                equalizer: Equalizer::Mic,
+                band,
+                gain: Gain::new(tenths).unwrap(),
+                frequency_hz: Some(freq),
+            }))
+        );
+    }
+    // 1 connect (0xB0) + 1 game EQ read (0x32 00) + 1 mic EQ read (0x32 02).
+    assert_eq!(transport.written().len(), 3);
+    assert_eq!(&transport.written()[1][..3], &[0x00, 0x32, 0x00]);
+    assert_eq!(&transport.written()[2][..3], &[0x00, 0x32, 0x02]);
+
+    let first_band = Band::all().next().unwrap();
+    headset
+        .apply(Setting::Headset(HeadsetSetting::EqualizerBand {
+            equalizer: Equalizer::Game,
+            band: first_band,
+            gain: Gain::new(60).unwrap(),
+            frequency_hz: Some(32),
+        }))
+        .unwrap();
+
+    let written = transport.written();
+    // +1 read (0x32 00) + 4 write frames (0xA7, 0x33, 0x27, 0x09).
+    assert_eq!(written.len(), 8);
+    assert_eq!(&written[3][..3], &[0x00, 0x32, 0x00]);
+    assert_eq!(
+        &written[4][..10],
+        &[0x00, 0xA7, 0x00, 0x01, b'C', b'u', b's', b't', b'o', b'm']
+    );
+    assert_eq!(
+        &written[5][..9],
+        &[0x00, 0x33, 0x00, 0x20, 0x00, 0x01, 0x3C, 0x86, 0x05]
+    );
+    assert_eq!(&written[6][..2], &[0x00, 0x27]);
+    assert_eq!(&written[7][..2], &[0x00, 0x09]);
+}
+
+#[test]
+fn headset_apply_eq_enables_disabled_band_and_preserves_other_nine_bands() {
+    // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Settings writes (#Blud 33 00)
+    let blud_game = vec![
+        0x00, 0x32, 0x00, //
+        0x3C, 0x00, 0x01, 0x3C, 0xC3, 0x02, // band 0: 60 Hz, +6.0 dB
+        0x78, 0x00, 0x01, 0x1E, 0xC3, 0x02, // band 1: 120 Hz, +3.0 dB
+        0xFA, 0x00, 0x01, 0x0A, 0xC3, 0x02, // band 2: 250 Hz, +1.0 dB
+        0xD0, 0x07, 0x01, 0x14, 0xE8, 0x03, // band 3: 2000 Hz, +2.0 dB
+        0x70, 0x17, 0x01, 0x14, 0xC3, 0x02, // band 4: 6000 Hz, +2.0 dB
+        0x40, 0x1F, 0x01, 0x14, 0xC3, 0x02, // band 5: 8000 Hz, +2.0 dB
+        0xE0, 0x2E, 0x01, 0x28, 0xC3, 0x02, // band 6: 12000 Hz, +4.0 dB
+        0x10, 0x27, 0x00, 0x00, 0xC3, 0x02, // band 7: 10000 Hz, type 0x00
+        0x10, 0x27, 0x00, 0x00, 0xC3, 0x02, // band 8: 10000 Hz, type 0x00
+        0x10, 0x27, 0x00, 0x00, 0xC3, 0x02, // band 9: 10000 Hz, type 0x00
+    ];
+    let transport = ScriptedMock::with_replies([
+        vec![
+            0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x00,
+        ],
+        blud_game.clone(),
+    ]);
+    let mut headset = SteelSeriesHeadset::connect(transport.clone(), &MODELS[1]).unwrap();
+
+    let band7 = Band::all().nth(7).unwrap();
+    headset
+        .apply(Setting::Headset(HeadsetSetting::EqualizerBand {
+            equalizer: Equalizer::Game,
+            band: band7,
+            gain: Gain::new(25).unwrap(),
+            frequency_hz: Some(10000),
+        }))
+        .unwrap();
+
+    let written = transport.written();
+    let eq_write = &written[3];
+    assert_eq!(&eq_write[..3], &[0x00, 0x33, 0x00]);
+    // Bands 0..7 unchanged.
+    assert_eq!(&eq_write[3..3 + 7 * 6], &blud_game[3..3 + 7 * 6]);
+    // Band 7 switched from type 0x00 to 0x01 with gain +2.5 dB (0x19), freq and Q kept.
+    assert_eq!(
+        &eq_write[3 + 7 * 6..3 + 8 * 6],
+        &[0x10, 0x27, 0x01, 0x19, 0xC3, 0x02]
+    );
+    // Bands 8..10 unchanged.
+    assert_eq!(
+        &eq_write[3 + 8 * 6..3 + 10 * 6],
+        &blud_game[3 + 8 * 6..3 + 10 * 6]
+    );
 }

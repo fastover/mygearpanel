@@ -3012,6 +3012,21 @@ fn check(
                 reason: format!("{rate} is not offered on this connection"),
             });
         }
+        Setting::Headset(mygearpanel_core::HeadsetSetting::EqualizerBand {
+            equalizer,
+            gain,
+            ..
+        }) => {
+            if let Some(spec) = capabilities.equalizer(equalizer)
+                && gain.get().abs() > spec.max_gain
+            {
+                return Err(Error::InvalidValue {
+                    setting: kind,
+                    reason: format!("gain {} exceeds limit {}", gain.get(), spec.max_gain),
+                });
+            }
+            return Ok(());
+        }
         Setting::LiftOff(_) | Setting::Sleep(_) | Setting::Headset(_) => return Ok(()),
         Setting::Lighting(lighting) => {
             let Some(caps) = capabilities.lighting else {
@@ -3243,6 +3258,7 @@ mod tests {
                     oled: None,
                     lighting: None,
                     level_steps: Vec::new(),
+                    equalizers: Vec::new(),
                 });
             }
             Ok(Capabilities {
@@ -3270,6 +3286,7 @@ mod tests {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -3433,6 +3450,7 @@ mod tests {
                 }),
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -7162,6 +7180,7 @@ mod tests {
                     stored: None,
                 }),
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -7408,6 +7427,7 @@ mod tests {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -8103,6 +8123,7 @@ mod tests {
                     stored: None,
                 }),
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -12264,6 +12285,7 @@ mod tests {
                     stored: self.state.lock().unwrap().light.map(|_| STORED_EFFECTS),
                 }),
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 
@@ -14928,5 +14950,55 @@ mod tests {
             fs::read_to_string(dir.file()).unwrap(),
             format!("{older}0c45:80cc.stored_light = on snow 60 3 - ff0000\n")
         );
+    }
+
+    #[test]
+    fn equalizer_band_above_device_max_gain_is_rejected_without_writing() {
+        let band = mygearpanel_core::Band::all().next().unwrap();
+        let kind = SettingKind::Headset(HeadsetSettingKind::EqualizerBand(
+            mygearpanel_core::Equalizer::Game,
+            band,
+        ));
+        let capabilities = Capabilities {
+            dpi: None,
+            polling_rates: Vec::new(),
+            battery: true,
+            oled: None,
+            lighting: None,
+            level_steps: Vec::new(),
+            equalizers: vec![mygearpanel_core::EqualizerSpec {
+                equalizer: mygearpanel_core::Equalizer::Game,
+                frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+                max_gain: 90,
+            }],
+        };
+        let too_high = Setting::Headset(HeadsetSetting::EqualizerBand {
+            equalizer: mygearpanel_core::Equalizer::Game,
+            band,
+            gain: mygearpanel_core::Gain::new(95).unwrap(),
+            frequency_hz: None,
+        });
+        let too_low = Setting::Headset(HeadsetSetting::EqualizerBand {
+            equalizer: mygearpanel_core::Equalizer::Game,
+            band,
+            gain: mygearpanel_core::Gain::new(-95).unwrap(),
+            frequency_hz: None,
+        });
+        let allowed = Setting::Headset(HeadsetSetting::EqualizerBand {
+            equalizer: mygearpanel_core::Equalizer::Game,
+            band,
+            gain: mygearpanel_core::Gain::new(-90).unwrap(),
+            frequency_hz: None,
+        });
+
+        assert!(matches!(
+            check(too_high, &capabilities, &[kind]),
+            Err(Error::InvalidValue { setting, .. }) if setting == kind
+        ));
+        assert!(matches!(
+            check(too_low, &capabilities, &[kind]),
+            Err(Error::InvalidValue { setting, .. }) if setting == kind
+        ));
+        assert!(check(allowed, &capabilities, &[kind]).is_ok());
     }
 }

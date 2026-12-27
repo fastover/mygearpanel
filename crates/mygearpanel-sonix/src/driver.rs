@@ -176,6 +176,7 @@ impl<T: Transport> Device for SonixKeyboard<T> {
                 stored: Some(ONIONITE_LIGHT),
             }),
             level_steps: Vec::new(),
+            equalizers: Vec::new(),
         })
     }
 

@@ -61,12 +61,6 @@ const MIC_PRESETS: [MicPreset; 4] = [
     MicPreset::Smooth,
 ];
 
-/// Frequencies of the bands of the game equalizer, in hertz.
-const GAME_FREQUENCIES: [u16; 10] = [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-
-/// Frequencies of the bands of the microphone equalizer, in hertz.
-const MIC_FREQUENCIES: [u16; 10] = [100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300];
-
 /// Distance between two gains a band can be set to, in tenths of a decibel.
 const GAIN_STEP: i32 = 5;
 
@@ -457,19 +451,22 @@ impl Page<'_> {
 
     fn equalizer(&self, equalizer: Equalizer) -> Option<Element<Msg>> {
         let strings = self.strings;
-        let (presets, frequencies) = match equalizer {
-            Equalizer::Game => (self.game_presets(), GAME_FREQUENCIES),
-            Equalizer::Mic => (self.mic_presets(), MIC_FREQUENCIES),
+        let presets = match equalizer {
+            Equalizer::Game => self.game_presets(),
+            Equalizer::Mic => self.mic_presets(),
         };
+        let spec = self.capabilities.equalizer(equalizer);
+        let max_gain = spec.map_or(Gain::MAX, |spec| spec.max_gain);
         let gain = strings.gain;
         let mut bands =
-            widget::Equalizer::new(i32::from(Gain::MAX), GAIN_STEP, gain).enabled(self.enabled);
+            widget::Equalizer::new(i32::from(max_gain), GAIN_STEP, gain).enabled(self.enabled);
         let mut found = false;
         for setting in &self.settings {
             let HeadsetSetting::EqualizerBand {
                 equalizer: of,
                 band,
                 gain,
+                frequency_hz,
             } = *setting
             else {
                 continue;
@@ -477,7 +474,9 @@ impl Page<'_> {
             if of != equalizer {
                 continue;
             }
-            let Some(&hertz) = frequencies.get(usize::from(band.index())) else {
+            let Some(hertz) = frequency_hz.or_else(|| {
+                spec.and_then(|spec| spec.frequencies.get(usize::from(band.index())).copied())
+            }) else {
                 continue;
             };
             found = true;
@@ -495,6 +494,7 @@ impl Page<'_> {
                         equalizer,
                         band,
                         gain,
+                        frequency_hz,
                     },
                 )
             });

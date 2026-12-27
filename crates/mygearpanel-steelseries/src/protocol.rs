@@ -1,8 +1,8 @@
 //! Pure functions that build and parse SteelSeries HID reports.
 
 use mygearpanel_core::{
-    AutoShutOff, Battery, BluetoothCallAttenuation, Brightness, Error, Level, MuteLedBrightness,
-    Result, RgbColor,
+    AutoShutOff, Battery, BluetoothCallAttenuation, Brightness, Equalizer, Error, Gain, Level,
+    MuteLedBrightness, Result, RgbColor,
 };
 
 use crate::models::KeyIdRange;
@@ -73,6 +73,37 @@ pub const HEADSET_SET_BT_CALL_ATTENUATION_COMMAND: u8 = 0xB3;
 /// Command byte sent after setting writes to persist them to onboard memory (`MI_03`).
 pub const HEADSET_SAVE_COMMAND: u8 = 0x09;
 
+/// Command byte for reading Arctis Nova 7 equalizer bands (`0x32 <domain>`, `MI_03`).
+pub const HEADSET_EQ_READ_COMMAND: u8 = 0x32;
+
+/// Command byte for writing Arctis Nova 7 equalizer bands (`0x33 <domain> <60 bytes>`, `MI_03`).
+pub const HEADSET_EQ_WRITE_COMMAND: u8 = 0x33;
+
+/// Command byte sent between an equalizer write (`0x33`) and save (`0x09`) (`MI_03`).
+pub const HEADSET_EQ_COMMIT_COMMAND: u8 = 0x27;
+
+/// Command byte for reading an Arctis Nova 7 equalizer preset name (`0xA6 <domain>`, `MI_03`).
+pub const HEADSET_EQ_NAME_READ_COMMAND: u8 = 0xA6;
+
+/// Command byte for writing an Arctis Nova 7 equalizer preset name (`0xA7 <domain>`, `MI_03`).
+pub const HEADSET_EQ_NAME_WRITE_COMMAND: u8 = 0xA7;
+
+/// Equalizer domain byte for 2.4 GHz wireless audio (`0x00`).
+pub const HEADSET_EQ_DOMAIN_GAME: u8 = 0x00;
+
+/// Equalizer domain byte for microphone audio (`0x02`).
+pub const HEADSET_EQ_DOMAIN_MIC: u8 = 0x02;
+
+/// Number of bands in each Arctis Nova 7 equalizer (`10`).
+pub const HEADSET_EQ_BAND_COUNT: usize = 10;
+
+/// Byte length of one Arctis Nova 7 equalizer band record (`6`).
+pub const HEADSET_EQ_BAND_LEN: usize = 6;
+
+/// Default center frequencies of the ten Arctis Nova 7 equalizer bands, in hertz.
+pub const HEADSET_EQ_FREQUENCIES: [u16; HEADSET_EQ_BAND_COUNT] =
+    [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
 /// Notification event byte for microphone mute toggle on the headset (`MI_05`).
 pub const HEADSET_EVENT_MIC_MUTED: u8 = 0x52;
 
@@ -119,6 +150,19 @@ pub struct HeadsetBluetoothSettings {
     pub on_power_up: bool,
     /// Game audio attenuation during Bluetooth calls (`0xB0` byte `[8]`, `0..=2`).
     pub call_attenuation: BluetoothCallAttenuation,
+}
+
+/// One 6-byte parametric equalizer band record from an Arctis Nova 7 `0x32` / `0x33` report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadsetEqBand {
+    /// Center frequency in hertz (`u16` LE).
+    pub frequency_hz: u16,
+    /// Likely filter type (`0x00` in unused bands, `0x01` peaking, `0x04`/`0x05` shelf).
+    pub filter_type: u8,
+    /// Gain in tenths of a decibel (`-120..=120`, i.e. -12.0 to +12.0 dB).
+    pub gain: Gain,
+    /// Likely Q factor scaled by 1000 (`u16` LE, e.g. `1414` ≈ √2, `707` ≈ 1/√2).
+    pub q_x1000: u16,
 }
 
 /// Decoded answer to a headset status query (`0xB0`).
@@ -581,6 +625,137 @@ pub fn encode_headset_bluetooth_call_attenuation(
 #[must_use]
 pub fn encode_headset_save() -> [u8; HEADSET_REPORT_LEN] {
     encode_headset_command(HEADSET_SAVE_COMMAND, None)
+}
+
+/// Returns the Arctis Nova 7 equalizer domain byte (`0x00` game, `0x02` mic).
+#[must_use]
+pub const fn eq_domain(equalizer: Equalizer) -> u8 {
+    match equalizer {
+        Equalizer::Game => HEADSET_EQ_DOMAIN_GAME,
+        Equalizer::Mic => HEADSET_EQ_DOMAIN_MIC,
+    }
+}
+
+/// Builds the 65-byte equalizer bands read request (`0x32 <domain>`) for `MI_03`.
+// [0] report id 0x00  [1] command 0x32  [2] domain  [3..65] 0x00
+#[must_use]
+pub const fn encode_headset_eq_read(equalizer: Equalizer) -> [u8; HEADSET_REPORT_LEN] {
+    let mut report = [0_u8; HEADSET_REPORT_LEN];
+    report[0] = HEADSET_REPORT_ID;
+    report[1] = HEADSET_EQ_READ_COMMAND;
+    report[2] = eq_domain(equalizer);
+    report
+}
+
+/// Tells whether `report` is a reply to a headset equalizer read (`0x32 <domain>`).
+// [0] report id 0x00  [1] command 0x32  [2] domain  [...]
+#[must_use]
+pub fn is_headset_eq_reply(report: &[u8], equalizer: Equalizer) -> bool {
+    report.len() >= 3
+        && report[0] == HEADSET_REPORT_ID
+        && report[1] == HEADSET_EQ_READ_COMMAND
+        && report[2] == eq_domain(equalizer)
+}
+
+/// Parses the ten 6-byte band records from a `0x32 <domain>` equalizer reply on `MI_03`.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] if the report is shorter than 63 bytes, does not
+/// match `00 32 <domain>`, or carries a gain outside `-120..=120` tenths of a dB.
+// [0] 0x00  [1] 0x32  [2] domain  [3..63] 10 x [freq_lo, freq_hi, type, gain_i8, q_lo, q_hi]
+pub fn decode_headset_eq(
+    report: &[u8],
+    equalizer: Equalizer,
+) -> Result<[HeadsetEqBand; HEADSET_EQ_BAND_COUNT]> {
+    let expected_len = 3 + HEADSET_EQ_BAND_COUNT * HEADSET_EQ_BAND_LEN;
+    if report.len() < expected_len || !is_headset_eq_reply(report, equalizer) {
+        return Err(Error::Protocol {
+            message: format!(
+                "invalid headset equalizer reply (len={}, head={:02x?})",
+                report.len(),
+                &report[..report.len().min(4)]
+            ),
+        });
+    }
+    let mut bands = [HeadsetEqBand {
+        frequency_hz: 0,
+        filter_type: 0,
+        gain: Gain::ZERO,
+        q_x1000: 0,
+    }; HEADSET_EQ_BAND_COUNT];
+    for (index, slot) in bands.iter_mut().enumerate() {
+        let offset = 3 + index * HEADSET_EQ_BAND_LEN;
+        let frequency_hz = u16::from_le_bytes([report[offset], report[offset + 1]]);
+        let filter_type = report[offset + 2];
+        let gain_tenths = i8::from_ne_bytes([report[offset + 3]]);
+        let gain = Gain::new(gain_tenths).ok_or_else(|| Error::Protocol {
+            message: format!("headset equalizer band {index} gain {gain_tenths} out of range"),
+        })?;
+        let q_x1000 = u16::from_le_bytes([report[offset + 4], report[offset + 5]]);
+        *slot = HeadsetEqBand {
+            frequency_hz,
+            filter_type,
+            gain,
+            q_x1000,
+        };
+    }
+    Ok(bands)
+}
+
+/// Builds the 65-byte equalizer preset name write report (`0xA7 <domain> <custom> <ASCII>`) for `MI_03`.
+// [0] 0x00  [1] 0xA7  [2] domain  [3] custom 0|1  [4..65] ASCII name + 0x00 padding
+#[must_use]
+pub fn encode_headset_eq_name_write(
+    equalizer: Equalizer,
+    custom: bool,
+    name: &str,
+) -> [u8; HEADSET_REPORT_LEN] {
+    let mut report = [0_u8; HEADSET_REPORT_LEN];
+    report[0] = HEADSET_REPORT_ID;
+    report[1] = HEADSET_EQ_NAME_WRITE_COMMAND;
+    report[2] = eq_domain(equalizer);
+    report[3] = u8::from(custom);
+    let bytes = name.as_bytes();
+    let max_len = HEADSET_REPORT_LEN - 4;
+    let copy_len = bytes.len().min(max_len);
+    report[4..4 + copy_len].copy_from_slice(&bytes[..copy_len]);
+    report
+}
+
+/// Builds the 65-byte equalizer bands write report (`0x33 <domain> <60 bytes>`) for `MI_03`.
+// [0] 0x00  [1] 0x33  [2] domain  [3..63] 10 x [freq_lo, freq_hi, type, gain_i8, q_lo, q_hi]  [63..65] 0x00
+#[must_use]
+pub fn encode_headset_eq_write(
+    equalizer: Equalizer,
+    bands: &[HeadsetEqBand; HEADSET_EQ_BAND_COUNT],
+) -> [u8; HEADSET_REPORT_LEN] {
+    let mut report = [0_u8; HEADSET_REPORT_LEN];
+    report[0] = HEADSET_REPORT_ID;
+    report[1] = HEADSET_EQ_WRITE_COMMAND;
+    report[2] = eq_domain(equalizer);
+    for (index, band) in bands.iter().enumerate() {
+        let offset = 3 + index * HEADSET_EQ_BAND_LEN;
+        let freq = band.frequency_hz.to_le_bytes();
+        let q = band.q_x1000.to_le_bytes();
+        report[offset] = freq[0];
+        report[offset + 1] = freq[1];
+        report[offset + 2] = band.filter_type;
+        report[offset + 3] = band.gain.get().to_ne_bytes()[0];
+        report[offset + 4] = q[0];
+        report[offset + 5] = q[1];
+    }
+    report
+}
+
+/// Builds the 65-byte equalizer commit report (`0x27`) sent between `0x33` and `0x09`.
+// [0] report id 0x00  [1] command 0x27  [2..65] 0x00
+#[must_use]
+pub const fn encode_headset_eq_commit() -> [u8; HEADSET_REPORT_LEN] {
+    let mut report = [0_u8; HEADSET_REPORT_LEN];
+    report[0] = HEADSET_REPORT_ID;
+    report[1] = HEADSET_EQ_COMMIT_COMMAND;
+    report
 }
 
 fn encode_headset_command(command: u8, value: Option<u8>) -> [u8; HEADSET_REPORT_LEN] {
@@ -1128,5 +1303,64 @@ mod tests {
         let save = encode_headset_save();
         assert_eq!(&save[..2], &[0x00, 0x09]);
         assert!(save[2..].iter().all(|&byte| byte == 0x00));
+    }
+
+    #[test]
+    fn decode_and_encode_headset_eq_match_captures() {
+        // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Custom equalizer band capture (2026-12-27)
+        let edited_game: [u8; 63] = [
+            0x00, 0x32, 0x00, //
+            0x21, 0x00, 0x01, 0x3C, 0x86, 0x05, // 33 Hz, +6.0 dB
+            0x42, 0x00, 0x01, 0xC4, 0x86, 0x05, // 66 Hz, -6.0 dB
+            0x7C, 0x00, 0x01, 0x78, 0x86, 0x05, // 124 Hz, +12.0 dB
+            0xF9, 0x00, 0x01, 0x01, 0x86, 0x05, // 249 Hz, +0.1 dB
+            0xF4, 0x01, 0x01, 0x00, 0x86, 0x05, // 500 Hz, 0.0 dB
+            0xE8, 0x03, 0x01, 0x00, 0x86, 0x05, // 1000 Hz, 0.0 dB
+            0xD0, 0x07, 0x01, 0x00, 0x86, 0x05, // 2000 Hz, 0.0 dB
+            0xA0, 0x0F, 0x01, 0x00, 0x86, 0x05, // 4000 Hz, 0.0 dB
+            0x40, 0x1F, 0x01, 0x00, 0x86, 0x05, // 8000 Hz, 0.0 dB
+            0x80, 0x3E, 0x01, 0x00, 0x86, 0x05, // 16000 Hz, 0.0 dB
+        ];
+        let bands = decode_headset_eq(&edited_game, Equalizer::Game).unwrap();
+        assert_eq!(bands[0].frequency_hz, 33);
+        assert_eq!(bands[0].gain.get(), 60);
+        assert_eq!(bands[0].q_x1000, 1414);
+        assert_eq!(bands[1].gain.get(), -60);
+        assert_eq!(bands[2].gain.get(), 120);
+        assert_eq!(bands[3].gain.get(), 1);
+        assert_eq!(bands[9].frequency_hz, 16000);
+        assert_eq!(bands[9].gain.get(), 0);
+
+        let encoded = encode_headset_eq_write(Equalizer::Game, &bands);
+        assert_eq!(&encoded[..3], &[0x00, 0x33, 0x00]);
+        assert_eq!(&encoded[3..63], &edited_game[3..63]);
+        assert_eq!(&encoded[63..], &[0x00, 0x00]);
+
+        let name = encode_headset_eq_name_write(Equalizer::Game, true, "Custom");
+        assert_eq!(
+            &name[..10],
+            &[0x00, 0xA7, 0x00, 0x01, b'C', b'u', b's', b't', b'o', b'm']
+        );
+        assert!(name[10..].iter().all(|&byte| byte == 0x00));
+
+        let commit = encode_headset_eq_commit();
+        assert_eq!(&commit[..2], &[0x00, 0x27]);
+        assert!(commit[2..].iter().all(|&byte| byte == 0x00));
+
+        // Reject wrong domain, short reply, and out-of-range gain (-121 tenths of a dB = 0x87).
+        assert!(matches!(
+            decode_headset_eq(&edited_game, Equalizer::Mic),
+            Err(Error::Protocol { .. })
+        ));
+        assert!(matches!(
+            decode_headset_eq(&edited_game[..62], Equalizer::Game),
+            Err(Error::Protocol { .. })
+        ));
+        let mut invalid_gain = edited_game;
+        invalid_gain[6] = 0x87;
+        assert!(matches!(
+            decode_headset_eq(&invalid_gain, Equalizer::Game),
+            Err(Error::Protocol { .. })
+        ));
     }
 }

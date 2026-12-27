@@ -440,3 +440,46 @@ confirming volume limiter persists across power cycles):
 > a0
 < a0 00 03 01 00 ff
 ```
+
+### Custom equalizer band capture (2026-12-27)
+
+Direct readback on `MI_03` (`1038:22A1`, GG closed) after editing 2.4 GHz
+equalizer bands in GG starting from `Flat` (band 1 = `+6.0 dB`, band 2 =
+`-6.0 dB`, band 3 = `+12.0 dB`, band 4 = `+0.1 dB`), clicking Save, and closing
+GG:
+
+```text
+> a6 00
+< a6 00 01 46 6c 61 74 20 65 64 69 74 65 64
+> 32 00
+< 32 00 21 00 01 3c 86 05 42 00 01 c4 86 05 7c 00 01 78 86 05 f9 00 01 01 86 05 f4 01 01 00 86 05 e8 03 01 00 86 05 d0 07 01 00 86 05 a0 0f 01 00 86 05 40 1f 01 00 86 05 80 3e 01 00 86 05
+```
+
+Confirms `0xA6`/`0xA7` byte `[2] = 0x01` for an edited preset (`"Flat edited"`)
+and `band[3]` as signed `i8` gain in tenths of a dB (`0x3c` = +60, `0xc4` = -60,
+`0x78` = +120, `0x01` = +1).
+
+After writing custom equalizer bands from MyGearPanel (`a7 <domain> 01 "Custom"`
+→ `33 <domain> ...` → `27` → `09`) for both 2.4 GHz audio and microphone (setting
+all bands to `0.0 dB` while preserving each band's existing frequency, type, and
+Q bytes), followed by direct readback on `MI_03`:
+
+```text
+> a7 00 01 43 75 73 74 6f 6d
+> 33 00 21 00 01 00 86 05 42 00 01 00 86 05 7c 00 01 00 86 05 f9 00 01 00 86 05 f4 01 01 00 86 05 e8 03 01 00 86 05 d0 07 01 00 86 05 a0 0f 01 00 86 05 40 1f 01 00 86 05 80 3e 01 00 86 05
+> 27
+> 09
+> a6 00
+< a6 00 01 43 75 73 74 6f 6d
+> 32 00
+< 32 00 21 00 01 00 86 05 42 00 01 00 86 05 7c 00 01 00 86 05 f9 00 01 00 86 05 f4 01 01 00 86 05 e8 03 01 00 86 05 d0 07 01 00 86 05 a0 0f 01 00 86 05 40 1f 01 00 86 05 80 3e 01 00 86 05
+
+> a7 02 01 43 75 73 74 6f 6d
+> 33 02 1f 00 04 00 c3 02 3e 00 01 00 c3 02 7d 00 01 00 c3 02 fa 00 01 00 c3 02 f4 01 01 00 c3 02 e8 03 01 00 c3 02 d0 07 01 00 c3 02 a0 0f 01 00 c3 02 40 1f 01 00 c3 02 80 3e 05 00 c3 02
+> 27
+> 09
+> a6 02
+< a6 02 01 43 75 73 74 6f 6d
+> 32 02
+< 32 02 1f 00 04 00 c3 02 3e 00 01 00 c3 02 7d 00 01 00 c3 02 fa 00 01 00 c3 02 f4 01 01 00 c3 02 e8 03 01 00 c3 02 d0 07 01 00 c3 02 a0 0f 01 00 c3 02 40 1f 01 00 c3 02 80 3e 05 00 c3 02
+```

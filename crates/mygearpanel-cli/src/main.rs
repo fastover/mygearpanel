@@ -949,6 +949,7 @@ mod tests {
                     stored: None,
                 }),
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             })
         }
 

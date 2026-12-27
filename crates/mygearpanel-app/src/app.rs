@@ -2729,6 +2729,7 @@ mod tests {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -2856,6 +2857,7 @@ mod tests {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: vec![
                 mygearpanel_core::SettingKind::Dpi,
@@ -2954,6 +2956,7 @@ mod tests {
                 }),
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -3035,6 +3038,7 @@ mod tests {
                 }),
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: Vec::new(),
             settings: Vec::new(),
@@ -3434,6 +3438,7 @@ mod tests {
                 equalizer: Equalizer::Game,
                 band: Band::all().last().unwrap(),
                 gain: Gain::new(tenths).unwrap(),
+                frequency_hz: None,
             })
         };
         let has =
@@ -4438,6 +4443,7 @@ mod tests {
                     stored: None,
                 }),
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: vec![SettingKind::Brightness, SettingKind::Lighting],
             settings: Vec::new(),
@@ -4492,6 +4498,7 @@ mod tests {
                 oled: None,
                 lighting: None,
                 level_steps: Vec::new(),
+                equalizers: Vec::new(),
             },
             supported: Vec::new(),
             settings: Vec::new(),
