@@ -172,6 +172,11 @@ while it is out of date.
 A device that stores its settings itself says so with `Device::keeps_settings`,
 and one that never reports on its own with `Device::must_be_asked`; the notes
 must show the latter with a measurement (CONTRIBUTING.md, "Stay light").
+When changes take effect immediately in RAM and a separate command writes them
+to flash, the driver leaves that save out of `Device::apply`, reports pending
+changes with `Device::has_unsaved_changes`, and writes them in
+`Device::save_changes`; the worker then saves once after changes pause, on
+exit, before sleep, and before closing the device for a vendor app.
 All questions follow one schedule (`devices/asked.rs`), and a device only states its
 values in `Device::ask_schedule`: how often it is asked while the window is hidden, while
 it is shown and while the page of the device is shown. One that must be asked has the
