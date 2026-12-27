@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mygearpanel_core::{
-    Battery, Capabilities, Connection, Device, DeviceEvent, DeviceInfo, Equalizer, EqualizerSpec,
-    Error, Result, Setting, SettingKind, Transport, WaitHandle,
+    Battery, Capabilities, Connection, Device, DeviceEvent, DeviceInfo, Equalizer,
+    EqualizerPresets, EqualizerSpec, Error, GamePreset, MicPreset, Result, Setting, SettingKind,
+    Transport, WaitHandle,
 };
 
 use crate::models::Model;
@@ -306,11 +307,23 @@ impl<T: Transport> Device for TurtleBeachHeadset<T> {
                     equalizer: Equalizer::Game,
                     frequencies: [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
                     max_gain: crate::records::MAX_GAIN,
+                    presets: EqualizerPresets::Game(vec![
+                        GamePreset::Signature,
+                        GamePreset::Bass,
+                        GamePreset::BassAndTreble,
+                        GamePreset::Vocal,
+                    ]),
                 },
                 EqualizerSpec {
                     equalizer: Equalizer::Mic,
                     frequencies: [100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300],
                     max_gain: crate::records::MAX_GAIN,
+                    presets: EqualizerPresets::Mic(vec![
+                        MicPreset::Signature,
+                        MicPreset::Full,
+                        MicPreset::Clarity,
+                        MicPreset::Smooth,
+                    ]),
                 },
             ],
         })

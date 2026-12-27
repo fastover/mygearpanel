@@ -266,6 +266,11 @@ The driver forwards its transport's `wait_handles` (`Device::wait_handles`):
 the app's device worker sleeps on them, so a driver that does not forward
 them never wakes the worker for its reports (disconnects, battery).
 
+For headset equalizers, the driver declares each equalizer's frequencies,
+gain limit, and supported presets (in display order) in
+`Capabilities::equalizers` (`EqualizerSpec::presets`). Only those presets
+are offered on the page and accepted by `apply`.
+
 ## 9. Test the driver with a scripted transport
 
 In `crates/mygearpanel-<vendor>/tests/driver.rs`: queue the captured answers,
@@ -314,8 +319,10 @@ the page of one mouse, headset or keyboard finds their way on the page of the ne
   Build it so that the next device with it needs no new page code.
   This holds for every kind of device: the driver says what the device can do
   (`Device::supported_settings`) and within which limits (`Capabilities`), and the
-  pages follow. Code in the app is needed only for a function that no device had
-  before.
+  pages follow. For headset equalizers, the page shows exactly the preset list
+  that the driver reports in `EqualizerSpec::presets` (in that order, plus
+  "Custom" when active); never hardcode a preset list in the page. Code in the
+  app is needed only for a function that no device had before.
 
 | The device has | Use |
 |----------------|-----|

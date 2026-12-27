@@ -5,9 +5,9 @@
 //! that was not read yet (the headset is off) is left out.
 
 use mygearpanel_core::{
-    AutoShutOff, BluetoothCallAttenuation, ButtonFunction, Capabilities, Equalizer, Gain,
-    GamePreset, HeadsetSetting, HeadsetSettingKind, HearingBoostMode, HubLight, Level, MicPreset,
-    MuteLedBrightness, Setting, SettingKind, WheelFunction,
+    AutoShutOff, BluetoothCallAttenuation, ButtonFunction, Capabilities, Equalizer,
+    EqualizerPresets, Gain, GamePreset, HeadsetSetting, HeadsetSettingKind, HearingBoostMode,
+    HubLight, Level, MicPreset, MuteLedBrightness, Setting, SettingKind, WheelFunction,
 };
 use mygearpanel_i18n::Strings;
 use mygearpanel_ui::Element;
@@ -43,22 +43,6 @@ const BUTTON_FUNCTIONS: [ButtonFunction; 3] = [
     ButtonFunction::NoiseCancellation,
     ButtonFunction::NextPreset,
     ButtonFunction::NoiseGate,
-];
-
-/// Presets for the game sound, in the order shown.
-const GAME_PRESETS: [GamePreset; 4] = [
-    GamePreset::Signature,
-    GamePreset::Bass,
-    GamePreset::BassAndTreble,
-    GamePreset::Vocal,
-];
-
-/// Presets for the microphone, in the order shown.
-const MIC_PRESETS: [MicPreset; 4] = [
-    MicPreset::Signature,
-    MicPreset::Full,
-    MicPreset::Clarity,
-    MicPreset::Smooth,
 ];
 
 /// Distance between two gains a band can be set to, in tenths of a decibel.
@@ -518,6 +502,14 @@ impl Page<'_> {
             HeadsetSetting::GamePreset(preset) => Some(preset),
             _ => None,
         })?;
+        let EqualizerPresets::Game(offered) =
+            &self.capabilities.equalizer(Equalizer::Game)?.presets
+        else {
+            return None;
+        };
+        if offered.is_empty() {
+            return None;
+        }
         let label = |preset| match preset {
             GamePreset::Custom => strings.preset_custom,
             GamePreset::Signature => strings.preset_signature,
@@ -525,7 +517,7 @@ impl Page<'_> {
             GamePreset::BassAndTreble => strings.preset_bass_and_treble,
             GamePreset::Vocal => strings.preset_vocal,
         };
-        let presets = with_custom(&GAME_PRESETS, current, GamePreset::Custom);
+        let presets = with_custom(offered, current, GamePreset::Custom);
         Some(self.choices(&presets, current, true, label, HeadsetSetting::GamePreset))
     }
 
@@ -535,6 +527,13 @@ impl Page<'_> {
             HeadsetSetting::MicPreset(preset) => Some(preset),
             _ => None,
         })?;
+        let EqualizerPresets::Mic(offered) = &self.capabilities.equalizer(Equalizer::Mic)?.presets
+        else {
+            return None;
+        };
+        if offered.is_empty() {
+            return None;
+        }
         let label = |preset| match preset {
             MicPreset::Custom => strings.preset_custom,
             MicPreset::Signature => strings.preset_signature,
@@ -542,7 +541,7 @@ impl Page<'_> {
             MicPreset::Clarity => strings.preset_clear,
             MicPreset::Smooth => strings.preset_smooth,
         };
-        let presets = with_custom(&MIC_PRESETS, current, MicPreset::Custom);
+        let presets = with_custom(offered, current, MicPreset::Custom);
         Some(self.choices(&presets, current, true, label, HeadsetSetting::MicPreset))
     }
 
