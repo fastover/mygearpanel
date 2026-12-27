@@ -591,6 +591,7 @@ fn headset_with_settings() -> DeviceView {
 fn headset_simple(connection: Option<Connection>) -> DeviceView {
     let settings = vec![
         Setting::Headset(HeadsetSetting::VolumeLimiter(true)),
+        Setting::Headset(HeadsetSetting::MicMuted(false)),
         Setting::Headset(HeadsetSetting::MicSensitivity(
             Level::new(57).unwrap_or(Level::ZERO),
         )),

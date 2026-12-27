@@ -408,7 +408,10 @@ still to be done by hand.
     onboard Sound, Microphone and Device settings. Change volume limiter,
     microphone sensitivity, microphone monitoring (sidetone), auto shut-off,
     mute light brightness, Bluetooth on power-up and Bluetooth call audio: each
-    change takes effect and stays after switching the headset off and back on. Plug the
+    change takes effect and stays after switching the headset off and back on.
+    Press the microphone mute button on the headset: the badge "Muted" on the
+    tab "Microphone" appears and disappears with it at once, and also shows
+    immediately when the headset connects while muted. Plug the
     USB-C charging cable in and out: the charging state updates live. With the
     headset on and untouched, MyGearPanel stays at 0 % CPU.
 45. **Dark Project ALU104 Onionite.** Close the web page of its maker and rename
@@ -512,5 +515,5 @@ owner's desktop with a real mouse. "Not yet run" marks what is left.
 | 41 Maximized window | owner, 2026-12-26: the maximized window looks good; the other steps: not yet run |
 | 42 Locked desktop with the Corsair K100 RGB | not yet run |
 | 43 Battery history | not yet run |
-| 44 SteelSeries Arctis Nova 7 Wireless | contributor's desktop (`1038:22A1`), 2026-12-26: OK, live connection state, battery, volume limiter, microphone sensitivity/monitoring, auto shut-off, mute light (Off/Low/Medium/High), Bluetooth on power-up and call attenuation verified |
+| 44 SteelSeries Arctis Nova 7 Wireless | contributor's desktop (`1038:22A1`), 2026-12-26: OK, live connection state, battery, volume limiter, microphone sensitivity/monitoring, auto shut-off, mute light (Off/Low/Medium/High), Bluetooth on power-up and call attenuation verified; 2026-12-27: live microphone mute badge and volume limiter power-cycle persistence verified |
 | 45 Dark Project ALU104 Onionite | owner's desktop (white, `0C45:FEFE` and `0C45:80CC`), 2026-12-27: OK, receiver plugged in while running, start while it does not answer, sleep and wake, sleep time over both connections, backup file, receiver to cable and back; not yet run: session locked, sleep switched off, Bluetooth, start without a battery history |

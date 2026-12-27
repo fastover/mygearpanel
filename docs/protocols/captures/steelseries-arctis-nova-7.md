@@ -400,3 +400,43 @@ readback, restore `0xB2 0x00`, and `0xAE 0x00` mute LED off):
 > a0
 < a0 14 00 01 00 ff
 ```
+
+### Microphone mute readback (`0xB0` byte `[9]`) and volume limiter power-cycle check (2026-12-27)
+
+Direct readback on `MI_03` (`1038:22A1`, GG closed) before muting (unmuted,
+volume limiter on):
+
+```text
+> b0
+< b0 03 57 03 64 64 00 00 01 00
+> 20
+< 20 07 00 01
+> a0
+< a0 00 03 01 00 ff
+```
+
+After pressing the microphone mute button on the headset (muted, LED on;
+`0xB0` byte `[9]` changed from `0x00` to `0x01`, while `0x20` and `0xA0` stayed
+unchanged):
+
+```text
+> b0
+< b0 03 57 03 64 64 00 00 01 01
+> 20
+< 20 07 00 01
+> a0
+< a0 00 03 01 00 ff
+```
+
+After unmuting the microphone and switching the headset off and back on
+(`0xB0` byte `[9]` returned to `0x00`; `0x20` byte `[3]` stayed `0x01`,
+confirming volume limiter persists across power cycles):
+
+```text
+> b0
+< b0 03 57 03 64 64 00 00 01 00
+> 20
+< 20 07 00 01
+> a0
+< a0 00 03 01 00 ff
+```

@@ -1915,6 +1915,12 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 self.take_battery(index, battery);
                 self.publish();
             }
+            Ok(Some(DeviceEvent::SettingChanged(setting))) => {
+                if self.slots[index].kept.is_some() {
+                    self.keep(index, setting);
+                    self.publish();
+                }
+            }
             Err(error) => {
                 // The handle is dead (cable pulled, receiver gone):
                 // only a rescan can bring the device back.
@@ -7290,6 +7296,8 @@ mod tests {
         outdated: bool,
         /// Runs during every question.
         during_call: Option<Box<dyn FnMut() + Send>>,
+        /// Live events returned by [`FakeHeadset::poll_event`], oldest first.
+        events: VecDeque<DeviceEvent>,
     }
 
     /// A headset that keeps its settings and must be asked.
@@ -7400,10 +7408,11 @@ mod tests {
             &mut self,
             _timeout: Duration,
         ) -> mygearpanel_core::Result<Option<DeviceEvent>> {
-            if self.state.lock().unwrap().unplugged {
+            let mut state = self.state.lock().unwrap();
+            if state.unplugged {
                 return Err(Error::Disconnected);
             }
-            Ok(None)
+            Ok(state.events.pop_front())
         }
     }
 
@@ -14455,5 +14464,35 @@ mod tests {
         assert_eq!(harness.battery_past(), None);
         // Nothing of this ever wakes the worker.
         assert!(wait_timeouts(&harness).iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn headset_setting_changed_event_updates_kept_settings_and_publishes() {
+        let dir = TempDir::new("headset-setting-changed");
+        let (mut harness, state) = headset_harness(&dir);
+        harness.take_messages();
+
+        let muted = Setting::Headset(HeadsetSetting::MicMuted(true));
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(DeviceEvent::SettingChanged(muted));
+        harness.turn_at(Duration::from_secs(1));
+
+        let view = harness.last_view_for(HEADSET_KEY).unwrap();
+        assert_eq!(view.settings, [monitoring(0), muted]);
+
+        harness.take_messages();
+        let unmuted = Setting::Headset(HeadsetSetting::MicMuted(false));
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(DeviceEvent::SettingChanged(unmuted));
+        harness.turn_at(Duration::from_secs(2));
+
+        let view = harness.last_view_for(HEADSET_KEY).unwrap();
+        assert_eq!(view.settings, [monitoring(0), unmuted]);
     }
 }
