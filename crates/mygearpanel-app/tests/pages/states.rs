@@ -665,6 +665,16 @@ fn headset_states(language: Language) -> Vec<(&'static str, Model)> {
         }
     }
     let muted = [Msg::DevicesChanged(muted), Msg::SelectTab(1)];
+    let mut simple_muted = devices_in(SampleState::HeadsetSimple);
+    for setting in simple_muted
+        .iter_mut()
+        .flat_map(|device| &mut device.settings)
+    {
+        if *setting == Setting::Headset(HeadsetSetting::MicMuted(false)) {
+            *setting = Setting::Headset(HeadsetSetting::MicMuted(true));
+        }
+    }
+    let simple_muted = [Msg::DevicesChanged(simple_muted), Msg::SelectTab(1)];
     // The widest row of presets.
     let mut custom = devices_in(SampleState::Headset);
     for setting in custom.iter_mut().flat_map(|device| &mut device.settings) {
@@ -703,6 +713,10 @@ fn headset_states(language: Language) -> Vec<(&'static str, Model)> {
         (
             "headset-simple-microphone",
             tab(SampleState::HeadsetSimple, 1),
+        ),
+        (
+            "headset-simple-microphone-muted",
+            model(Page::Main, language, simple_muted),
         ),
         ("headset-simple-battery", tab(SampleState::HeadsetSimple, 2)),
         ("headset-simple-device", tab(SampleState::HeadsetSimple, 3)),

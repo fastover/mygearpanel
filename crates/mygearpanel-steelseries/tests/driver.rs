@@ -355,6 +355,7 @@ fn headset_connect_online_reads_battery_and_skips_chatmix_jitter() {
         headset.supported_settings(),
         [
             SettingKind::Headset(HeadsetSettingKind::VolumeLimiter),
+            SettingKind::Headset(HeadsetSettingKind::MicMuted),
             SettingKind::Headset(HeadsetSettingKind::MicSensitivity),
             SettingKind::Headset(HeadsetSettingKind::MicMonitoring),
             SettingKind::Headset(HeadsetSettingKind::AutoShutOff),
@@ -427,6 +428,12 @@ fn headset_processes_live_notifications_and_ignores_unrelated_reports() {
 
     assert_eq!(
         headset.poll_event(Duration::ZERO).unwrap(),
+        Some(DeviceEvent::SettingChanged(Setting::Headset(
+            HeadsetSetting::MicMuted(true)
+        )))
+    );
+    assert_eq!(
+        headset.poll_event(Duration::ZERO).unwrap(),
         Some(DeviceEvent::Battery(Battery::new(47, false).unwrap()))
     );
     assert_eq!(
@@ -446,8 +453,23 @@ fn headset_processes_live_notifications_and_ignores_unrelated_reports() {
         Some(DeviceEvent::Disconnected)
     );
     assert_eq!(
+        headset
+            .read(SettingKind::Headset(HeadsetSettingKind::MicMuted))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
         headset.poll_event(Duration::ZERO).unwrap(),
         Some(DeviceEvent::Connected)
+    );
+    // Disconnect clears the last known mute state, so a matching 0x52 report
+    // after reconnect is emitted rather than suppressed as unchanged.
+    transport.push_reply(vec![0x00, 0x52, 0x00, 0x01]);
+    assert_eq!(
+        headset.poll_event(Duration::ZERO).unwrap(),
+        Some(DeviceEvent::SettingChanged(Setting::Headset(
+            HeadsetSetting::MicMuted(true)
+        )))
     );
 
     // take_control refreshes status and queues the fresh battery event.
@@ -470,6 +492,13 @@ fn headset_rejects_apply_and_read_without_writing() {
         Err(Error::UnsupportedSetting(SettingKind::Dpi))
     ));
     assert!(matches!(
+        headset.apply(Setting::Headset(HeadsetSetting::MicMuted(true))),
+        Err(Error::InvalidValue {
+            setting: SettingKind::Headset(HeadsetSettingKind::MicMuted),
+            ..
+        })
+    ));
+    assert!(matches!(
         headset.read(SettingKind::Dpi),
         Err(Error::UnsupportedSetting(SettingKind::Dpi))
     ));
@@ -488,6 +517,9 @@ fn headset_read_queries_fresh_values_each_time() {
         vec![0x00, 0xA0, 0x1E, 0x02, 0x01, 0x00, 0xFF],
         vec![0x00, 0xB0, 0x03, 0x64, 0x03, 0x64, 0x64, 0x02, 0x01, 0x01],
         vec![0x00, 0xB0, 0x03, 0x64, 0x03, 0x64, 0x64, 0x00, 0x00, 0x02],
+        vec![
+            0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x01,
+        ],
     ]);
     let mut headset = SteelSeriesHeadset::connect(transport.clone(), &MODELS[1]).unwrap();
 
@@ -545,7 +577,13 @@ fn headset_read_queries_fresh_values_each_time() {
             BluetoothCallAttenuation::MuteGame
         )))
     );
-    assert_eq!(transport.written().len(), 8);
+    assert_eq!(
+        headset
+            .read(SettingKind::Headset(HeadsetSettingKind::MicMuted))
+            .unwrap(),
+        Some(Setting::Headset(HeadsetSetting::MicMuted(true)))
+    );
+    assert_eq!(transport.written().len(), 9);
     assert_eq!(&transport.written()[1][..2], &[0x00, 0x20]);
     assert_eq!(&transport.written()[2][..2], &[0x00, 0x20]);
     assert_eq!(&transport.written()[3][..2], &[0x00, 0x20]);
@@ -553,6 +591,7 @@ fn headset_read_queries_fresh_values_each_time() {
     assert_eq!(&transport.written()[5][..2], &[0x00, 0xA0]);
     assert_eq!(&transport.written()[6][..2], &[0x00, 0xB0]);
     assert_eq!(&transport.written()[7][..2], &[0x00, 0xB0]);
+    assert_eq!(&transport.written()[8][..2], &[0x00, 0xB0]);
 }
 
 #[test]

@@ -15,8 +15,8 @@ use crate::models::{KeyIdRange, Model};
 use crate::protocol::{
     HEADSET_REPORT_LEN, HeadsetAudioSettings, HeadsetBluetoothSettings, HeadsetNotification,
     HeadsetPowerSettings, HeadsetStatus, OLED_PIXELS_LEN, decode_headset_audio,
-    decode_headset_bluetooth, decode_headset_notification, decode_headset_power,
-    decode_headset_status, encode_direct_lighting, encode_headset_audio_read,
+    decode_headset_bluetooth, decode_headset_mic_muted, decode_headset_notification,
+    decode_headset_power, decode_headset_status, encode_direct_lighting, encode_headset_audio_read,
     encode_headset_auto_shut_off, encode_headset_bluetooth_call_attenuation,
     encode_headset_bluetooth_on_power_up, encode_headset_mic_volume, encode_headset_mute_led,
     encode_headset_power_read, encode_headset_save, encode_headset_sidetone,
@@ -34,6 +34,7 @@ const MAX_NOTES: usize = 32;
 /// Settings supported by [`SteelSeriesHeadset`].
 const HEADSET_SETTINGS: &[SettingKind] = &[
     SettingKind::Headset(HeadsetSettingKind::VolumeLimiter),
+    SettingKind::Headset(HeadsetSettingKind::MicMuted),
     SettingKind::Headset(HeadsetSettingKind::MicSensitivity),
     SettingKind::Headset(HeadsetSettingKind::MicMonitoring),
     SettingKind::Headset(HeadsetSettingKind::AutoShutOff),
@@ -212,9 +213,10 @@ impl<T: Transport> Device for SteelSeriesKeyboard<T> {
 
 /// A SteelSeries Arctis Nova 7 wireless headset behind its USB transmitter.
 ///
-/// Reads and applies onboard settings over `MI_03` (`0x20`, `0xA0`, `0x37`,
-/// `0x39`, `0xA3`, `0x09`) and listens passively for connection, battery, and
-/// charging notifications on `MI_05`.
+/// Reads and applies onboard settings over `MI_03` (`0x20`, `0xA0`, `0xB0`,
+/// `0x37`, `0x39`, `0x3A`, `0xA3`, `0xAE`, `0xB2`, `0xB3`, `0x09`) and listens
+/// passively for connection, battery, charging, and microphone mute
+/// notifications on `MI_05`.
 #[derive(Debug)]
 pub struct SteelSeriesHeadset<T: Transport> {
     transport: T,
@@ -224,6 +226,7 @@ pub struct SteelSeriesHeadset<T: Transport> {
     connected: bool,
     waiting: bool,
     battery: Option<Battery>,
+    mic_muted: Option<bool>,
     pending_events: VecDeque<DeviceEvent>,
     notes: Vec<String>,
 }
@@ -278,6 +281,7 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             connected: false,
             waiting: true,
             battery: None,
+            mic_muted: None,
             pending_events: VecDeque::new(),
             notes: Vec::new(),
         }
@@ -327,6 +331,13 @@ impl<T: Transport> SteelSeriesHeadset<T> {
         decode_headset_bluetooth(&buf[..len])
     }
 
+    /// Sends `0xB0` and decodes the current microphone mute state.
+    fn query_mic_muted(&mut self) -> Result<bool> {
+        let request = encode_headset_status_request();
+        let (buf, len) = self.query_reply(&request, is_headset_status_reply)?;
+        decode_headset_mic_muted(&buf[..len])
+    }
+
     /// Sends `0x20` and decodes the current microphone settings.
     fn query_audio(&mut self) -> Result<HeadsetAudioSettings> {
         let request = encode_headset_audio_read();
@@ -357,6 +368,7 @@ impl<T: Transport> SteelSeriesHeadset<T> {
             HeadsetNotification::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.mic_muted = None;
                     Some(DeviceEvent::Disconnected)
                 } else {
                     None
@@ -385,6 +397,15 @@ impl<T: Transport> SteelSeriesHeadset<T> {
                 }
                 self.battery = Some(next);
                 Some(DeviceEvent::Battery(next))
+            }
+            HeadsetNotification::MicMuted(muted) => {
+                if !self.connected || self.waiting || self.mic_muted == Some(muted) {
+                    return None;
+                }
+                self.mic_muted = Some(muted);
+                Some(DeviceEvent::SettingChanged(Setting::Headset(
+                    HeadsetSetting::MicMuted(muted),
+                )))
             }
         }
     }
@@ -441,6 +462,12 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             Setting::Headset(HeadsetSetting::BluetoothCallAttenuation(mode)) => {
                 encode_headset_bluetooth_call_attenuation(mode)
             }
+            Setting::Headset(HeadsetSetting::MicMuted(_)) => {
+                return Err(Error::InvalidValue {
+                    setting: setting.kind(),
+                    reason: "the headset changes microphone mute itself".to_owned(),
+                });
+            }
             _ => return Err(Error::UnsupportedSetting(setting.kind())),
         };
         if self.waiting || !self.connected {
@@ -486,6 +513,11 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
                 Ok(Some(Setting::Headset(HeadsetSetting::VolumeLimiter(
                     audio.volume_limiter,
                 ))))
+            }
+            SettingKind::Headset(HeadsetSettingKind::MicMuted) => {
+                let muted = self.query_mic_muted()?;
+                self.mic_muted = Some(muted);
+                Ok(Some(Setting::Headset(HeadsetSetting::MicMuted(muted))))
             }
             SettingKind::Headset(HeadsetSettingKind::MicSensitivity) => {
                 let audio = self.query_audio()?;
@@ -540,6 +572,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.mic_muted = None;
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(None)
@@ -558,6 +591,7 @@ impl<T: Transport> Device for SteelSeriesHeadset<T> {
             HeadsetStatus::Disconnected => {
                 if self.connected {
                     self.connected = false;
+                    self.mic_muted = None;
                     self.pending_events.push_back(DeviceEvent::Disconnected);
                 }
                 Ok(())

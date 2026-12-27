@@ -219,6 +219,7 @@ SteelSeries GG [S4], and cross-checked with HeadsetControl [S5].
 | Mute LED brightness | `0xA0` byte `[2]` (**single source**) | `0xAE <level>` | yes | `0x00` (off), `0x01` (low), `0x02` (medium), `0x03` (high) captured |
 | Bluetooth default on power-up | `0xB0` byte `[7]` (**single source**) | `0xB2 <0/1>` | yes | `0x00` (off), `0x01` (on); reads back as `0x01` after saving and persists across power cycles |
 | Bluetooth call attenuation | `0xB0` byte `[8]` (**single source**) | `0xB3 <mode>` | yes | `0x00` (do nothing), `0x01` (-12 dB), `0x02` (mute game audio); updated live in `0xB0` |
+| Microphone mute | `0xB0` byte `[9]` (**single source**) | — (read-only; live event `0x52`) | — | `0x00` (unmuted), `0x01` (muted); read from `0xB0` and pushed live via `MI_05` `0x52` |
 | Microphone volume | `0x20` byte `[1]` (**single source**) | `0x37 <level>` | yes | `0x02`, `0x03`, `0x04`, `0x07` captured; HeadsetControl [S5] lists `0..=7` (8 levels; `0`, `1`, `5`, `6` not yet verified on hardware) |
 | Sidetone | `0x20` byte `[2]` | `0x39 <level>` | yes | `0x00` (off), `0x01` (low), `0x02` (medium), `0x03` (high) captured |
 | Volume limiter | `0x20` byte `[3]` (**single source**) | `0x3A <0/1>` | yes | `0x00` (off), `0x01` (on); persists across power cycles |
@@ -234,7 +235,7 @@ All commands are sent on `ep=0x00` (`wIndex=3`); replies arrive on `ep=0x84`
 #### Status (`0xB0`)
 
 - Request: `b0 00...`
-- Response: `b0 <conn> <battery> <charge> <game> <chat> <bt_state?> <bt_default?> <bt_call> 00...`
+- Response: `b0 <conn> <battery> <charge> <game> <chat> <bt_state?> <bt_default?> <bt_call> <mic_muted> 00...`
 
 | Offset | Size | Meaning | Observed values |
 | ------ | ---- | ------- | --------------- |
@@ -247,6 +248,7 @@ All commands are sent on `ep=0x00` (`wIndex=3`); replies arrive on `ep=0x84`
 | `6` | 1 | Bluetooth state (likely) | `0x00` when off; changed to `0x02` after powering on with Bluetooth default enabled |
 | `7` | 1 | Bluetooth default on power-up | `0x00` off, `0x01` on (persists across power cycles) |
 | `8` | 1 | Bluetooth call attenuation | `0x00` do nothing, `0x01` -12 dB, `0x02` mute game (updated live; **single source** [S4]; see open questions for offline value) |
+| `9` | 1 | Microphone muted | `0x00` unmuted, `0x01` muted (updated live; **single source** [S4]) |
 
 - Notes:
   - Both ChatMix bytes are `0x64` when the dial is centered. Turning toward
@@ -277,8 +279,7 @@ All commands are sent on `ep=0x00` (`wIndex=3`); replies arrive on `ep=0x84`
 - Request: `20 00...`
 - Response: `20 <mic_volume> <sidetone> <volume_limiter> 00...`
   - Observed on startup: `20 07 00 01`.
-  - Observed after headset power cycle: `20 07 00 00`, followed immediately by
-    GG writing `3a 00` (see open questions).
+  - Confirmed on `1038:22A1` (2026-12-27): `20 07 00 01` stayed `0x01` after switching the headset off and back on with GG closed.
 - Source: [S4] (all bytes); [S5] (command `0x20` and `byte[2]` sidetone on
   Gen 2 `0x227E` only; `byte[1]` microphone volume and `byte[3]` volume
   limiter are **single source**)
@@ -414,7 +415,7 @@ Each 6-byte band record:
 | Event byte | Format | Meaning | Observed values |
 | ---------- | ------ | ------- | --------------- |
 | `0x45` | `45 <game> <chat>` | ChatMix dial moved | `0x00..=0x64` per byte; `45 64 64` centered (minor idle jitter `63`/`64` seen) |
-| `0x52` | `52 00 <muted>` | Microphone mute toggled on headset | `0x00` unmuted, `0x01` muted |
+| `0x52` | `52 00 <muted>` | Microphone mute toggled on headset | `0x00` unmuted, `0x01` muted (live notification; current state is also in `0xB0` byte `[9]`) |
 | `0xB7` | `b7 <percent>` | Battery level changed | `0x2F` (47%), `0x31` (49%), `0x32` (50%) |
 | `0xB9` | `b9 <state>` | Headset link state changed | `0x02` disconnected, `0x03` connected |
 | `0xBB` | `bb <state>` | Charging state changed | `0x01` charging (USB-C plugged in), `0x03` discharging (unplugged) |

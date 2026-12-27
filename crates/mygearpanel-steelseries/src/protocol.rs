@@ -73,6 +73,9 @@ pub const HEADSET_SET_BT_CALL_ATTENUATION_COMMAND: u8 = 0xB3;
 /// Command byte sent after setting writes to persist them to onboard memory (`MI_03`).
 pub const HEADSET_SAVE_COMMAND: u8 = 0x09;
 
+/// Notification event byte for microphone mute toggle on the headset (`MI_05`).
+pub const HEADSET_EVENT_MIC_MUTED: u8 = 0x52;
+
 /// Notification event byte for battery percentage changes (`MI_05`).
 pub const HEADSET_EVENT_BATTERY: u8 = 0xB7;
 
@@ -138,6 +141,8 @@ pub enum HeadsetNotification {
     BatteryPercent(u8),
     /// Charging state changed (`0xBB 0x01` charging, `0xBB 0x03` discharging).
     Charging(bool),
+    /// Microphone mute toggled on the headset (`0x52 0x00 0x00` unmuted, `0x52 0x00 0x01` muted).
+    MicMuted(bool),
 }
 
 /// Builds the 643-byte HID feature report that draws `pixels` on the OLED display.
@@ -291,17 +296,22 @@ pub fn decode_headset_status(report: &[u8]) -> Result<HeadsetStatus> {
     }
 }
 
-/// Parses a connection, battery, or charging notification read from Windows HID (`MI_05`).
+/// Parses a connection, battery, charging, or microphone mute notification read from Windows HID (`MI_05`).
 ///
-/// Returns `None` for unrelated reports (such as `ChatMix` `0x45`, mic mute
-/// `0x52`, or echoed `0xB0` replies) and for unrecognized payloads.
-// [0] report id 0x00  [1] event byte  [2] value byte  [...]
+/// Returns `None` for unrelated reports (such as `ChatMix` `0x45` or echoed
+/// `0xB0` replies) and for unrecognized payloads.
+// [0] report id 0x00  [1] event byte  [2..] value bytes
 #[must_use]
 pub fn decode_headset_notification(report: &[u8]) -> Option<HeadsetNotification> {
     if report.len() < 3 || report[0] != HEADSET_REPORT_ID {
         return None;
     }
     match report[1] {
+        HEADSET_EVENT_MIC_MUTED if report.len() >= 4 && report[2] == 0x00 => match report[3] {
+            0x00 => Some(HeadsetNotification::MicMuted(false)),
+            0x01 => Some(HeadsetNotification::MicMuted(true)),
+            _ => None,
+        },
         HEADSET_EVENT_LINK => match report[2] {
             HEADSET_LINK_DISCONNECTED => Some(HeadsetNotification::Disconnected),
             HEADSET_LINK_CONNECTED => Some(HeadsetNotification::Connected),
@@ -469,6 +479,33 @@ pub fn decode_headset_bluetooth(report: &[u8]) -> Result<HeadsetBluetoothSetting
         on_power_up,
         call_attenuation,
     })
+}
+
+/// Parses the microphone mute state from a connected `0xB0` status reply read from Windows HID (`MI_03`).
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] if the report is shorter than 11 bytes, does not
+/// start with `00 b0 03`, or has an unknown microphone mute byte (`> 1`).
+// [0] report id 0x00  [1] command 0xB0  [2] link 0x03  [3..10] status/BT  [10] mic muted 0|1  [...]
+pub fn decode_headset_mic_muted(report: &[u8]) -> Result<bool> {
+    if report.len() < 11 || !is_headset_status_reply(report) || report[2] != HEADSET_LINK_CONNECTED
+    {
+        return Err(Error::Protocol {
+            message: format!(
+                "invalid headset mic mute status reply (len={}, head={:02x?})",
+                report.len(),
+                &report[..report.len().min(11)]
+            ),
+        });
+    }
+    match report[10] {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(Error::Protocol {
+            message: format!("unknown headset microphone mute byte 0x{other:02x}"),
+        }),
+    }
 }
 
 /// Builds the 65-byte microphone volume write report (`0x37`, `0..=7`) for `MI_03`.
@@ -810,13 +847,23 @@ mod tests {
             decode_headset_notification(&[0x00, 0xBB, 0x03]),
             Some(HeadsetNotification::Charging(false))
         );
+        // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Headset controls
+        assert_eq!(
+            decode_headset_notification(&[0x00, 0x52, 0x00, 0x01]),
+            Some(HeadsetNotification::MicMuted(true))
+        );
+        assert_eq!(
+            decode_headset_notification(&[0x00, 0x52, 0x00, 0x00]),
+            Some(HeadsetNotification::MicMuted(false))
+        );
     }
 
     #[test]
     fn decode_headset_notification_ignores_unrelated_and_invalid_reports() {
         // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Headset controls
         assert_eq!(decode_headset_notification(&[0x00, 0x45, 0x64, 0x64]), None);
-        assert_eq!(decode_headset_notification(&[0x00, 0x52, 0x00, 0x01]), None);
+        assert_eq!(decode_headset_notification(&[0x00, 0x52, 0x00]), None);
+        assert_eq!(decode_headset_notification(&[0x00, 0x52, 0x00, 0x02]), None);
         assert_eq!(
             decode_headset_notification(&[0x00, 0xB0, 0x03, 0x30, 0x03]),
             None
@@ -998,6 +1045,39 @@ mod tests {
         ));
         assert!(matches!(
             decode_headset_bluetooth(&[0x00, 0xB0, 0x03, 0x64, 0x03, 0x64, 0x64, 0x00, 0x00, 0x03]),
+            Err(Error::Protocol { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_headset_mic_muted_matches_captured_status_replies() {
+        // capture: docs/protocols/captures/steelseries-arctis-nova-7.md, Microphone mute readback (0xB0 byte 9)
+        assert!(
+            !decode_headset_mic_muted(&[
+                0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x00,
+            ])
+            .unwrap()
+        );
+        assert!(
+            decode_headset_mic_muted(&[
+                0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x01,
+            ])
+            .unwrap()
+        );
+        assert!(matches!(
+            decode_headset_mic_muted(&[0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01]),
+            Err(Error::Protocol { .. })
+        ));
+        assert!(matches!(
+            decode_headset_mic_muted(&[
+                0x00, 0xB0, 0x02, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x01,
+            ]),
+            Err(Error::Protocol { .. })
+        ));
+        assert!(matches!(
+            decode_headset_mic_muted(&[
+                0x00, 0xB0, 0x03, 0x57, 0x03, 0x64, 0x64, 0x00, 0x00, 0x01, 0x02,
+            ]),
             Err(Error::Protocol { .. })
         ));
     }

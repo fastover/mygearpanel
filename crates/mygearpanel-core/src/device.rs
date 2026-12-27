@@ -49,6 +49,9 @@ pub enum DeviceEvent {
     Disconnected,
     /// The battery state changed.
     Battery(Battery),
+    /// A setting changed on the device itself (for example the microphone
+    /// mute button on a headset).
+    SettingChanged(Setting),
     /// The user pressed a button or turned the wheel of a device the computer
     /// controls ([`Device::computer_control`]).
     Input(InputEvent),
