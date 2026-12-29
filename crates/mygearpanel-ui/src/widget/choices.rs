@@ -175,7 +175,7 @@ impl<Msg: 'static> From<Toggles<Msg>> for Element<Msg> {
                 None => button,
             }
         });
-        Self::row(buttons.collect()).spacing(Space::S)
+        Self::wrapping_row(buttons.collect()).spacing(Space::S)
     }
 }
 
@@ -482,6 +482,21 @@ mod tests {
         assert_eq!(on.2, [check, check, plus]);
         assert_eq!(off.2, [plus, check, plus]);
         assert_eq!(on.0, off.0);
+    }
+
+    #[test]
+    fn toggles_wrap_to_a_second_row_in_a_narrow_width() {
+        let toggles = Toggles::new()
+            .toggle("Clock", true, Some('c'))
+            .toggle("Battery", true, Some('b'))
+            .toggle("CPU", true, Some('p'));
+
+        let (element, _) = render(toggles, Size::new(160.0, 120.0), None);
+        let rects: Vec<Rect> = element.children().iter().map(Element::rect).collect();
+
+        assert_eq!(rects.len(), 3);
+        assert!(rects[2].y > rects[0].y);
+        assert!(rects.iter().all(|rect| rect.right() <= 160.0));
     }
 
     #[test]
