@@ -411,9 +411,11 @@ pub(crate) const EN: Strings = Strings {
     oled_metric_cpu_load: "CPU",
     oled_metric_ram: "RAM",
     oled_metric_gpu_temp: "GPU",
+    oled_metric_now_playing: "Show currently playing track",
     oled_stay_light_hint: "\"Battery\" is that of a connected device, \"CPU\" and \"RAM\" show how busy the \
-                           computer is, \"GPU\" the temperature of an NVIDIA card.\nThe display is \
-                           black while the computer is locked or asleep, and when you switch this off.",
+                           computer is, and \"GPU\" the temperature of an NVIDIA card. While media is \
+                           playing or paused, the current track replaces them.\nThe display is black while \
+                           the computer is locked or asleep, and when you switch this off.",
     keyboard_in_control: "The keyboard controls itself.",
     take_control: "Let MyGearPanel control it",
     controlled_by: "Controlled by",

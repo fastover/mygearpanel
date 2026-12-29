@@ -658,15 +658,8 @@ mod tests {
                 strings.tray_open,
                 strings.tray_exit,
                 strings.low_battery_title,
-                strings.oled_display,
-                strings.oled_live_stats,
                 strings.exact_value,
                 strings.values_kept_by_app,
-                strings.oled_refresh_interval,
-                strings.oled_metrics,
-                strings.oled_metric_clock,
-                strings.oled_metric_battery,
-                strings.oled_stay_light_hint,
             ]
         };
         let english = texts(Language::English.strings());
@@ -689,6 +682,29 @@ mod tests {
         );
         assert_ne!((english.battery_last)(85), (polish.battery_last)(85));
         assert_ne!((english.tray_more)(2), (polish.tray_more)(2));
+    }
+
+    #[test]
+    fn strings_pl_and_en_have_oled_texts() {
+        let texts = |strings: &Strings| {
+            [
+                strings.oled_display,
+                strings.oled_live_stats,
+                strings.oled_refresh_interval,
+                strings.oled_metrics,
+                strings.oled_metric_clock,
+                strings.oled_metric_battery,
+                strings.oled_metric_now_playing,
+                strings.oled_stay_light_hint,
+            ]
+        };
+        let english = texts(Language::English.strings());
+        let polish = texts(Language::Polish.strings());
+
+        for (english, polish) in english.into_iter().zip(polish) {
+            assert!(!english.is_empty() && !polish.is_empty());
+            assert_ne!(english, polish);
+        }
     }
 
     #[test]

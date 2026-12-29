@@ -32,6 +32,8 @@
 //! - tells whether Caps Lock is on (`is_caps_lock_on`),
 //! - passes on the sound that the computer plays (`OutputSound`), never that
 //!   of a microphone,
+//! - watches Windows media controls for the currently playing track
+//!   (`MediaWatcher`),
 //! - keeps one copy of the app running (`SingleInstance`) and brings the
 //!   running copy's window to the front (`show_running_window`).
 //!
@@ -78,6 +80,8 @@ mod layered;
 mod local_time;
 #[cfg(windows)]
 mod locale;
+#[cfg(windows)]
+mod media;
 #[cfg(windows)]
 mod message;
 #[cfg(windows)]
@@ -131,6 +135,8 @@ pub use instance::{RunningWindow, SingleInstance, show_running_window};
 pub use local_time::local_time;
 #[cfg(windows)]
 pub use locale::user_language;
+#[cfg(windows)]
+pub use media::{MediaWatcher, NowPlaying, PlaybackState};
 #[cfg(windows)]
 pub use message::show_error;
 #[cfg(windows)]

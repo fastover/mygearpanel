@@ -161,7 +161,7 @@ know nothing about devices, and the drivers know nothing about windows. Only
     `keyboard-indicators`,
     `keyboard-macro`, `keyboard-macro-replay`, `keyboard-macro-press`,
     `keyboard-macro-times`,
-    `keyboard-wheel`, `keyboard-lock`, `keyboard-one-color`, `keyboard-lights`,
+    `keyboard-wheel`, `keyboard-lock`, `keyboard-one-color`, `keyboard-now-playing`, `keyboard-lights`,
     `keyboard-wireless`, `keyboard-wireless-charging`, `keyboard-asleep`,
     `keyboard-light`, `keyboard-light-color`, `keyboard-light-unknown`,
     `keyboard-light-off`, `keyboard-light-keys`, `keyboard-light-keys-note`,
@@ -648,7 +648,8 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   when the session is locked too. While the tab "Battery" is in view (`Command::SetBatteryInView`) the page gets
   the readings of its device (`Msg::BatteryPast`), again when there is a new one, and in a turn that runs
   anyway when the last time was more than a minute ago.
-- **OLED live stats (`oled.rs`, `keyboard_page.rs`, `mygearpanel-win/src/telemetry.rs`):**
+- **OLED live stats (`oled.rs`, `keyboard_page.rs`, `mygearpanel-win/src/telemetry.rs`,
+  `mygearpanel-win/src/media.rs`):**
   off by default, stored per device under `oled.<vid:pid>.enabled`,
   `oled.<vid:pid>.interval_ms` (`2000`, `5000`, `10000`) and
   `oled.<vid:pid>.metrics` in `app.ini` (`preferences.rs`). The device worker
@@ -660,11 +661,26 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   for CPU load, `GlobalMemoryStatusEx` for RAM usage, `GetLocalTime` for the
   clock, and dynamically loaded `System32\nvml.dll` for NVIDIA GPU temperature;
   on dual-GPU laptops, querying NVML may wake or keep the discrete NVIDIA GPU
-  awake). Only enabled metrics are read: clock-only wakes once per minute,
-  battery-only redraws on battery events plus the 5-minute burn-in shift
-  without re-sampling CPU/RAM/GPU, and locking the desktop
+  awake). "Now playing" (`OledMetric::NowPlaying`) is purely event-driven:
+  `mygearpanel-win/src/media.rs` (`MediaWatcher`) subscribes to Windows
+  Global System Media Transport Controls
+  (`GlobalSystemMediaTransportControlsSessionManager`) on a dedicated thread
+  with zero polling and wakes the worker only on session, track or playback-state
+  changes. While media is playing or paused, the OLED shows the track title,
+  artist (with common non-ASCII Latin characters folded to ASCII for the 5×7
+  font and clean ellipsis truncation; when a playing track's title or artist
+  overflows the 19-character viewport, a bounded one-shot scroll pass runs
+  once at 10 FPS after a 1.5 s pause and then stops with zero further wakeups)
+  and a play/pause glyph, pausing OS
+  telemetry polling until media stops; when idle, the display falls back to the
+  other selected metrics (or stays blank if none are selected). Track titles and
+  artist names stay in memory and are omitted from logs and `Debug` output.
+  Only enabled metrics are read: clock-only wakes once per minute,
+  battery-only or now-playing-only redraws on events plus the 5-minute burn-in
+  shift without re-sampling CPU/RAM/GPU, and locking the desktop
   (`WM_WTSSESSION_CHANGE`) or sleeping (`WM_POWERBROADCAST`) clears the OLED
-  to black, pauses all updates, and releases telemetry until unlock/resume.
+  to black, pauses all updates, releases telemetry and stops the media watcher
+  until unlock/resume.
   While the tab "Display" with the drawing of the display is in view
   (`Command::SetOledInView`), the worker also sends the page the picture it drew last
   (`Msg::OledChanged`), only when it is another one. That causes no telemetry, no

@@ -845,6 +845,7 @@ mod tests {
             vec![
                 crate::oled::OledMetric::Clock,
                 crate::oled::OledMetric::GpuTemp,
+                crate::oled::OledMetric::NowPlaying,
             ],
         );
         preferences.set_oled_config(keyboard, config.clone());
