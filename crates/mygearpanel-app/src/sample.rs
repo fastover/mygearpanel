@@ -39,7 +39,10 @@ use crate::key_actions::{KeyAction, KeyPress, Modifier, key_parts};
 use crate::key_editor::KeysMsg;
 use crate::keyboard_page::LightsView;
 use crate::macros::{Macro, PlayMode};
-use crate::oled::{OledConfig, OledPicture, OledSnapshot, render_oled_frame_shifted};
+use crate::oled::{
+    OledConfig, OledMetric, OledNowPlaying, OledPicture, OledPlaybackState, OledSnapshot,
+    render_oled_frame_shifted,
+};
 use crate::pair_pick::PairsMsg;
 use crate::profiles::ProfileMsg;
 use crate::selection::{DrawingMsg, PartGroup};
@@ -172,6 +175,8 @@ pub enum SampleState {
     KeyboardLock,
     /// A keyboard with one color for all keys and a small screen, both in use.
     KeyboardOneColor,
+    /// The same keyboard showing a playing track on its OLED display.
+    KeyboardNowPlaying,
     /// A keyboard whose lights alone MyGearPanel controls, with a small screen.
     KeyboardLights,
     /// A wireless keyboard on its receiver with 36 % and still light in one color.
@@ -255,7 +260,7 @@ pub enum SampleState {
 
 impl SampleState {
     /// Every state, in the order of the documentation.
-    pub const ALL: [Self; 104] = [
+    pub const ALL: [Self; 105] = [
         Self::Connected,
         Self::LowBattery,
         Self::Charging,
@@ -287,6 +292,7 @@ impl SampleState {
         Self::KeyboardWheel,
         Self::KeyboardLock,
         Self::KeyboardOneColor,
+        Self::KeyboardNowPlaying,
         Self::KeyboardLights,
         Self::KeyboardWireless,
         Self::KeyboardWirelessCharging,
@@ -397,6 +403,7 @@ impl SampleState {
             Self::KeyboardWheel => "keyboard-wheel",
             Self::KeyboardLock => "keyboard-lock",
             Self::KeyboardOneColor => "keyboard-one-color",
+            Self::KeyboardNowPlaying => "keyboard-now-playing",
             Self::KeyboardLights => "keyboard-lights",
             Self::KeyboardWireless => "keyboard-wireless",
             Self::KeyboardWirelessCharging => "keyboard-wireless-charging",
@@ -530,9 +537,7 @@ pub fn devices_in(state: SampleState) -> Vec<DeviceView> {
         SampleState::HeadsetSpareBattery
         | SampleState::HeadsetNoSpareBattery
         | SampleState::HeadsetOff => return vec![headset_in(state)],
-        SampleState::HeadsetSimple => {
-            return vec![headset_simple(Some(Connection::Wireless))];
-        }
+        SampleState::HeadsetSimple => return vec![headset_simple(Some(Connection::Wireless))],
         SampleState::HeadsetSimpleOff => return vec![headset_simple(None)],
         SampleState::Keyboard
         | SampleState::KeyboardControlled
@@ -554,7 +559,9 @@ pub fn devices_in(state: SampleState) -> Vec<DeviceView> {
         | SampleState::KeyboardLock => {
             return vec![keyboard_with_settings()];
         }
-        SampleState::KeyboardOneColor => return vec![keyboard_of_one_color()],
+        SampleState::KeyboardOneColor | SampleState::KeyboardNowPlaying => {
+            return vec![keyboard_of_one_color()];
+        }
         SampleState::KeyboardLights => return vec![keyboard_with_lights()],
         SampleState::KeyboardWireless => return vec![wireless_keyboard()],
         SampleState::KeyboardWirelessCharging => return vec![charging_keyboard()],
@@ -677,19 +684,25 @@ fn lights_only_steps() -> Vec<Msg> {
     steps
 }
 
+/// Returns steps for sample states that do not use the controlled keyboard.
+fn standalone_steps(state: SampleState) -> Option<Vec<Msg>> {
+    Some(match state {
+        SampleState::KeyboardOneColor => oled_steps(),
+        SampleState::KeyboardNowPlaying => now_playing_steps(),
+        SampleState::KeyboardLights => lights_only_steps(),
+        SampleState::StartBlocked => blocked_start_steps(),
+        SampleState::Failure => vec![failed_change()],
+        SampleState::KeyboardBackup(it) | SampleState::HeadsetBackup(it) => backups::steps(it),
+        _ => return None,
+    })
+}
+
 /// Returns what the user did before the page looks like `state`, after the
 /// devices of [`devices_in`] were found.
 #[must_use]
 pub fn steps_in(state: SampleState) -> Vec<Msg> {
-    match state {
-        SampleState::KeyboardOneColor => return oled_steps(),
-        SampleState::KeyboardLights => return lights_only_steps(),
-        SampleState::StartBlocked => return blocked_start_steps(),
-        SampleState::Failure => return vec![failed_change()],
-        SampleState::KeyboardBackup(it) | SampleState::HeadsetBackup(it) => {
-            return backups::steps(it);
-        }
-        _ => {}
+    if let Some(steps) = standalone_steps(state) {
+        return steps;
     }
     let key = keyboard_with_settings().key;
     let mut steps = vec![Msg::ChangeControl(key, ControlChange::Enabled(true))];
@@ -935,6 +948,7 @@ fn oled_steps() -> Vec<Msg> {
         cpu_load_percent: Some(24),
         ram_percent: Some(48),
         gpu_temp_c: Some(62),
+        now_playing: None,
     };
     let dots = render_oled_frame_shifted(&OledConfig::default(), &snapshot, 0);
     let picture = OledPicture {
@@ -943,6 +957,33 @@ fn oled_steps() -> Vec<Msg> {
     };
     vec![
         Msg::SetOledEnabled(device, true),
+        Msg::OledChanged(Some(picture)),
+    ]
+}
+
+/// Returns the steps to a playing track on the OLED display of the keyboard
+/// with one color.
+fn now_playing_steps() -> Vec<Msg> {
+    let device = keyboard_of_one_color().key;
+    let mut config = OledConfig::default();
+    config.enabled = true;
+    config.toggle_metric(OledMetric::NowPlaying);
+    let snapshot = OledSnapshot {
+        now_playing: Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Playing,
+        }),
+        ..OledSnapshot::default()
+    };
+    let dots = render_oled_frame_shifted(&config, &snapshot, 0);
+    let picture = OledPicture {
+        device,
+        dots: Box::new(dots),
+    };
+    vec![
+        Msg::SetOledEnabled(device, true),
+        Msg::ToggleOledMetric(device, OledMetric::NowPlaying),
         Msg::OledChanged(Some(picture)),
     ]
 }

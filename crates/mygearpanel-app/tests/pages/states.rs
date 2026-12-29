@@ -743,6 +743,18 @@ fn one_color_states(language: Language) -> Vec<(&'static str, Model)> {
             one_color_keyboard(language, vec![Msg::SelectTab(1), Msg::OledChanged(None)]),
         ),
         (
+            "keyboard-now-playing",
+            model(
+                Page::Main,
+                language,
+                std::iter::once(Msg::DevicesChanged(devices_in(
+                    SampleState::KeyboardNowPlaying,
+                )))
+                .chain(steps_in(SampleState::KeyboardNowPlaying))
+                .chain([Msg::SelectTab(1)]),
+            ),
+        ),
+        (
             "apex-pro-uncontrolled-static",
             lights_only_keyboard(language, Vec::new()),
         ),

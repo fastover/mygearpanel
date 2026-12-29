@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::settings_store::DeviceKey;
 
@@ -39,6 +39,47 @@ pub const OLED_SHIFT_OFFSETS: [(isize, isize); 9] = [
     (0, -1),
 ];
 
+/// Height of one unscaled glyph in pixels.
+const GLYPH_HEIGHT: usize = 7;
+
+/// Width of one unscaled glyph in pixels (excluding inter-character spacing).
+const GLYPH_WIDTH: usize = 5;
+
+/// Horizontal advance per unscaled character (`5` glyph + `1` gap).
+const GLYPH_ADVANCE: usize = 6;
+
+/// Maximum characters per line in the Now Playing layout (`19 * 6 - 1 = 113 px`
+/// at `x = 12`, leaving a 2 px burn-in shift margin on the right edge).
+const NOW_PLAYING_MAX_CHARS: usize = 19;
+
+/// Pixel width of the Now Playing text viewport (`19 * 6 - 1 = 113 px`).
+const NOW_PLAYING_TEXT_WIDTH: usize = NOW_PLAYING_MAX_CHARS * GLYPH_ADVANCE - 1;
+
+/// Pause at the beginning of a long track before the one-shot scroll begins.
+pub const NOW_PLAYING_SCROLL_START_PAUSE: Duration = Duration::from_millis(1_500);
+
+/// Interval between scroll steps during the one-shot pass (10 FPS).
+pub const NOW_PLAYING_SCROLL_STEP_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Horizontal step in pixels per scroll tick (`2 px / 100 ms = 20 px/s`).
+const NOW_PLAYING_SCROLL_STEP_PX: usize = 2;
+
+/// Pause at the end of the one-shot scroll before snapping back to rest.
+pub const NOW_PLAYING_SCROLL_END_PAUSE: Duration = Duration::from_millis(1_500);
+
+/// Maximum horizontal scroll distance in pixels so very long titles still end
+/// quickly.
+const NOW_PLAYING_MAX_SCROLL_PX: usize = 360;
+
+/// Play sign glyph character used in the Now Playing layout.
+const PLAY_GLYPH: char = '\u{25B6}';
+
+/// Pause sign glyph character used in the Now Playing layout.
+const PAUSE_GLYPH: char = '\u{23F8}';
+
+/// Ellipsis glyph character appended when a track title or artist is truncated.
+const ELLIPSIS_GLYPH: char = '\u{2026}';
+
 /// One metric that can be displayed on the keyboard's OLED screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OledMetric {
@@ -52,16 +93,19 @@ pub enum OledMetric {
     RamUsage,
     /// NVIDIA GPU temperature (`GPU 62°C`).
     GpuTemp,
+    /// Currently playing media track from Windows media controls.
+    NowPlaying,
 }
 
 impl OledMetric {
     /// Every metric in UI display order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Clock,
         Self::DeviceBattery,
         Self::CpuLoad,
         Self::RamUsage,
         Self::GpuTemp,
+        Self::NowPlaying,
     ];
 
     /// Returns the stable token stored in `app.ini`.
@@ -73,6 +117,7 @@ impl OledMetric {
             Self::CpuLoad => "cpu_load",
             Self::RamUsage => "ram",
             Self::GpuTemp => "gpu_temp",
+            Self::NowPlaying => "now_playing",
         }
     }
 
@@ -93,6 +138,7 @@ impl FromStr for OledMetric {
             "cpu_load" => Ok(Self::CpuLoad),
             "ram" => Ok(Self::RamUsage),
             "gpu_temp" => Ok(Self::GpuTemp),
+            "now_playing" => Ok(Self::NowPlaying),
             _ => Err(()),
         }
     }
@@ -155,10 +201,12 @@ impl fmt::Display for OledInterval {
 pub enum OledCadence {
     /// Display is off or has no metrics; 0 wakeups.
     Off,
-    /// Only event-driven metrics (e.g. device battery); redraws on events plus
-    /// a slow [`OLED_SHIFT_INTERVAL`] timer for burn-in protection.
+    /// Only event-driven metrics (e.g. device battery or now playing); redraws
+    /// on events plus a slow [`OLED_SHIFT_INTERVAL`] timer for burn-in
+    /// protection.
     EventOnly,
-    /// Clock (and optionally battery) only; wake once per minute at the minute boundary.
+    /// Clock (and optionally battery/now playing) only; wake once per minute at
+    /// the minute boundary.
     Minute,
     /// At least one polled metric (CPU, RAM, GPU); wake at `interval`.
     Poll(Duration),
@@ -209,17 +257,33 @@ impl OledConfig {
         &self.metrics
     }
 
+    /// Returns the number of active stat metrics (excluding [`OledMetric::NowPlaying`],
+    /// which temporarily replaces the stats while media is playing).
+    #[must_use]
+    pub fn stat_count(&self) -> usize {
+        self.metrics
+            .iter()
+            .filter(|&&metric| metric != OledMetric::NowPlaying)
+            .count()
+    }
+
     /// Replaces the active metrics, preserving order, dropping duplicates and
-    /// clamping to [`MAX_ACTIVE_METRICS`].
+    /// clamping regular stat metrics to [`MAX_ACTIVE_METRICS`].
+    /// [`OledMetric::NowPlaying`] does not count toward [`MAX_ACTIVE_METRICS`].
     pub fn set_metrics(&mut self, metrics: impl IntoIterator<Item = OledMetric>) {
         self.metrics.clear();
+        let mut stats = 0;
         for metric in metrics {
-            if self.metrics.len() >= MAX_ACTIVE_METRICS {
-                break;
+            if self.metrics.contains(&metric) {
+                continue;
             }
-            if !self.metrics.contains(&metric) {
-                self.metrics.push(metric);
+            if metric != OledMetric::NowPlaying {
+                if stats >= MAX_ACTIVE_METRICS {
+                    continue;
+                }
+                stats += 1;
             }
+            self.metrics.push(metric);
         }
     }
 
@@ -229,14 +293,14 @@ impl OledConfig {
         self.metrics.contains(&metric)
     }
 
-    /// Toggles `metric` on or off; returns `false` if already at
-    /// [`MAX_ACTIVE_METRICS`] and `metric` could not be added.
+    /// Toggles `metric` on or off; returns `false` if `metric` is a regular
+    /// stat and [`MAX_ACTIVE_METRICS`] stats are already active.
     pub fn toggle_metric(&mut self, metric: OledMetric) -> bool {
         if let Some(index) = self.metrics.iter().position(|&item| item == metric) {
             self.metrics.remove(index);
             return true;
         }
-        if self.metrics.len() >= MAX_ACTIVE_METRICS {
+        if metric != OledMetric::NowPlaying && self.stat_count() >= MAX_ACTIVE_METRICS {
             return false;
         }
         self.metrics.push(metric);
@@ -259,8 +323,46 @@ impl OledConfig {
     }
 }
 
+/// Whether a media session is playing or paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OledPlaybackState {
+    /// Media is actively playing.
+    Playing,
+    /// Media is paused.
+    Paused,
+}
+
+/// Currently playing track shown on an OLED display.
+///
+/// `Debug` omits `title` and `artist` so track names never reach logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OledNowPlaying {
+    /// Track title.
+    pub title: String,
+    /// Artist name (may be empty).
+    pub artist: String,
+    /// Playback state (playing or paused).
+    pub state: OledPlaybackState,
+}
+
+impl OledNowPlaying {
+    /// Returns whether at least one of title or artist has visible text.
+    #[must_use]
+    pub fn has_text(&self) -> bool {
+        !self.title.trim().is_empty() || !self.artist.trim().is_empty()
+    }
+}
+
+impl fmt::Debug for OledNowPlaying {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OledNowPlaying")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Live values rendered onto the 128×40 OLED bitmap.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OledSnapshot {
     /// NVIDIA GPU temperature in degrees Celsius.
     pub gpu_temp_c: Option<i16>,
@@ -272,6 +374,8 @@ pub struct OledSnapshot {
     pub device_battery_percent: Option<u8>,
     /// Local wall-clock `(hour, minute)`.
     pub clock: Option<(u8, u8)>,
+    /// Currently playing media track from Windows media controls.
+    pub now_playing: Option<OledNowPlaying>,
 }
 
 /// What MyGearPanel drew last on the OLED display of a device, for its page.
@@ -284,6 +388,104 @@ pub struct OledPicture {
     pub dots: Box<[u8; OLED_BITMAP_LEN]>,
 }
 
+/// One-shot horizontal scroll state for a long Now Playing track title or
+/// artist. Starts when a long track begins playing, scrolls once to the end,
+/// pauses briefly and stops (zero wakeups afterwards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NowPlayingScroll {
+    max_px: usize,
+    phase: ScrollPhase,
+    next_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollPhase {
+    /// Showing the resting start of the track before scrolling begins.
+    StartPause,
+    /// Scrolling horizontally by `px` pixels (`1..=max_px`).
+    Moving(usize),
+    /// Holding at the end (`max_px`) before returning to the resting view.
+    EndPause,
+}
+
+impl NowPlayingScroll {
+    /// Starts a one-shot scroll pass for `track` at `now`, or returns `None`
+    /// if `track` is not playing or already fits without truncation.
+    #[must_use]
+    pub fn start(track: &OledNowPlaying, now: Instant) -> Option<Self> {
+        if track.state != OledPlaybackState::Playing {
+            return None;
+        }
+        let max_px = now_playing_overflow_px(track);
+        if max_px == 0 {
+            return None;
+        }
+        Some(Self {
+            max_px,
+            phase: ScrollPhase::StartPause,
+            next_at: now + NOW_PLAYING_SCROLL_START_PAUSE,
+        })
+    }
+
+    /// Returns the current horizontal scroll offset in pixels, or `None` while
+    /// showing the resting truncated view.
+    #[must_use]
+    pub const fn offset(self) -> Option<usize> {
+        match self.phase {
+            ScrollPhase::StartPause => None,
+            ScrollPhase::Moving(px) => Some(px),
+            ScrollPhase::EndPause => Some(self.max_px),
+        }
+    }
+
+    /// Returns when the next scroll step is due.
+    #[must_use]
+    pub const fn next_due(self) -> Instant {
+        self.next_at
+    }
+
+    /// Advances the animation at `now`; returns `false` once the one-shot pass
+    /// has finished and should be cleared.
+    pub fn advance(&mut self, now: Instant) -> bool {
+        if now < self.next_at {
+            return true;
+        }
+        match self.phase {
+            ScrollPhase::StartPause => {
+                let first = NOW_PLAYING_SCROLL_STEP_PX.min(self.max_px);
+                self.phase = ScrollPhase::Moving(first);
+                self.next_at = now + NOW_PLAYING_SCROLL_STEP_INTERVAL;
+                true
+            }
+            ScrollPhase::Moving(px) if px < self.max_px => {
+                let next = (px + NOW_PLAYING_SCROLL_STEP_PX).min(self.max_px);
+                self.phase = ScrollPhase::Moving(next);
+                self.next_at = now + NOW_PLAYING_SCROLL_STEP_INTERVAL;
+                true
+            }
+            ScrollPhase::Moving(_) => {
+                self.phase = ScrollPhase::EndPause;
+                self.next_at = now + NOW_PLAYING_SCROLL_END_PAUSE;
+                true
+            }
+            ScrollPhase::EndPause => false,
+        }
+    }
+}
+
+/// Returns how many pixels the longer of `track`'s title or artist overflows
+/// the Now Playing viewport, capped to keep one-shot scrolling brief.
+#[must_use]
+pub fn now_playing_overflow_px(track: &OledNowPlaying) -> usize {
+    let title = normalize_oled_text(&track.title);
+    let artist = normalize_oled_text(&track.artist);
+    let title_overflow = text_width(&title, 1).saturating_sub(NOW_PLAYING_TEXT_WIDTH);
+    let artist_overflow = text_width(&artist, 1).saturating_sub(NOW_PLAYING_TEXT_WIDTH);
+    title_overflow
+        .max(artist_overflow)
+        .min(NOW_PLAYING_MAX_SCROLL_PX)
+}
+
 /// Renders `config` and `snapshot` into a 128×40 row-major MSB-first monochrome
 /// bitmap, shifted by `OLED_SHIFT_OFFSETS[shift_step % len]` inside the free
 /// margins to protect the OLED against burn-in.
@@ -293,22 +495,48 @@ pub fn render_oled_frame_shifted(
     snapshot: &OledSnapshot,
     shift_step: usize,
 ) -> [u8; OLED_BITMAP_LEN] {
-    let (dx, dy) = OLED_SHIFT_OFFSETS[shift_step % OLED_SHIFT_OFFSETS.len()];
-    render_into_bitmap(config, snapshot, dx, dy).pixels
+    render_oled_frame_scrolled(config, snapshot, shift_step, None)
 }
 
-/// Renders `config` and `snapshot` with pixel offset `(dx, dy)`.
+/// Renders `config` and `snapshot` like [`render_oled_frame_shifted`], with an
+/// optional horizontal `scroll_px` offset for a one-shot Now Playing pass.
+#[must_use]
+pub fn render_oled_frame_scrolled(
+    config: &OledConfig,
+    snapshot: &OledSnapshot,
+    shift_step: usize,
+    scroll_px: Option<usize>,
+) -> [u8; OLED_BITMAP_LEN] {
+    let (dx, dy) = OLED_SHIFT_OFFSETS[shift_step % OLED_SHIFT_OFFSETS.len()];
+    render_into_bitmap(config, snapshot, dx, dy, scroll_px).pixels
+}
+
+/// Renders `config` and `snapshot` with pixel offset `(dx, dy)` and optional
+/// horizontal Now Playing scroll offset.
 fn render_into_bitmap(
     config: &OledConfig,
     snapshot: &OledSnapshot,
     dx: isize,
     dy: isize,
+    scroll_px: Option<usize>,
 ) -> Bitmap {
     let mut canvas = Bitmap::new();
+    if config.contains(OledMetric::NowPlaying)
+        && let Some(track) = snapshot
+            .now_playing
+            .as_ref()
+            .filter(|track| track.has_text())
+    {
+        draw_now_playing(&mut canvas, track, dx, dy, scroll_px);
+        return canvas;
+    }
+
     let labels: Vec<String> = config
         .metrics()
         .iter()
-        .map(|&metric| format_metric(metric, snapshot))
+        .copied()
+        .filter(|&metric| metric != OledMetric::NowPlaying)
+        .map(|metric| format_metric(metric, snapshot))
         .collect();
     match labels.as_slice() {
         [] => {}
@@ -345,19 +573,162 @@ fn render_into_bitmap(
     canvas
 }
 
+/// Draws the 128×40 Now Playing layout: play/pause sign on the left, title on
+/// top and artist below (or a single vertically centred line if one is empty).
+/// When `scroll_px` is `Some`, overflowing lines are scrolled horizontally
+/// inside the clipped text viewport; when `None`, they are cleanly truncated
+/// with an ellipsis.
+fn draw_now_playing(
+    canvas: &mut Bitmap,
+    track: &OledNowPlaying,
+    dx: isize,
+    dy: isize,
+    scroll_px: Option<usize>,
+) {
+    let icon = match track.state {
+        OledPlaybackState::Playing => PLAY_GLYPH,
+        OledPlaybackState::Paused => PAUSE_GLYPH,
+    };
+    let full_title = normalize_oled_text(&track.title);
+    let full_artist = normalize_oled_text(&track.artist);
+    let icon_str = icon.to_string();
+    let clip_left = shift(12, dx);
+    let clip_right = shift(12 + NOW_PLAYING_TEXT_WIDTH, dx);
+    let draw_line = |canvas: &mut Bitmap, y: usize, full: &str| {
+        if let Some(offset) = scroll_px {
+            let overflow = text_width(full, 1).saturating_sub(NOW_PLAYING_TEXT_WIDTH);
+            let applied = isize::try_from(offset.min(overflow)).unwrap_or(0);
+            canvas.draw_text_clipped(
+                clip_left - applied,
+                shift(y, dy),
+                full,
+                clip_left,
+                clip_right,
+            );
+        } else {
+            let truncated = truncate_oled_text(full, NOW_PLAYING_MAX_CHARS);
+            canvas.draw_text(clip_left, shift(y, dy), &truncated, 1);
+        }
+    };
+    match (full_title.is_empty(), full_artist.is_empty()) {
+        (false, false) => {
+            canvas.draw_text(shift(3, dx), shift(8, dy), &icon_str, 1);
+            draw_line(canvas, 8, &full_title);
+            draw_line(canvas, 24, &full_artist);
+        }
+        (false, true) => {
+            canvas.draw_text(shift(3, dx), shift(16, dy), &icon_str, 1);
+            draw_line(canvas, 16, &full_title);
+        }
+        (true, false) => {
+            canvas.draw_text(shift(3, dx), shift(16, dy), &icon_str, 1);
+            draw_line(canvas, 16, &full_artist);
+        }
+        (true, true) => {}
+    }
+}
+
+/// Normalizes track text for the 5×7 OLED font: folds common Latin diacritics
+/// (such as Polish and European accents) and typographic punctuation to ASCII,
+/// strips combining marks and collapses whitespace.
+fn normalize_oled_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        match fold_non_ascii(ch) {
+            Some(replacement) => out.push_str(replacement),
+            None => out.push(ch),
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Truncates `text` to at most `max_chars` characters, appending an ellipsis
+/// glyph when shortened.
+fn truncate_oled_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    while truncated.ends_with(' ') {
+        truncated.pop();
+    }
+    truncated.push(ELLIPSIS_GLYPH);
+    truncated
+}
+
+/// Maps common non-ASCII Latin characters (including Polish diacritics) and
+/// typographic punctuation to readable ASCII equivalents for the 5×7 OLED font.
+const fn fold_non_ascii(ch: char) -> Option<&'static str> {
+    match ch {
+        // Polish diacritics.
+        'Ą' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' => Some("A"),
+        'ą' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' => Some("a"),
+        'Ć' | 'Ç' | 'Č' | 'Ĉ' => Some("C"),
+        'ć' | 'ç' | 'č' | 'ĉ' => Some("c"),
+        'Ę' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ě' | 'Ē' | 'Ĕ' => Some("E"),
+        'ę' | 'è' | 'é' | 'ê' | 'ë' | 'ě' | 'ē' | 'ĕ' => Some("e"),
+        'Ł' | 'Ĺ' | 'Ļ' | 'Ľ' => Some("L"),
+        'ł' | 'ĺ' | 'ļ' | 'ľ' => Some("l"),
+        'Ń' | 'Ñ' | 'Ň' | 'Ņ' => Some("N"),
+        'ń' | 'ñ' | 'ň' | 'ņ' => Some("n"),
+        'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ő' | 'Ō' => Some("O"),
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ő' | 'ō' => Some("o"),
+        'Ś' | 'Š' | 'Ş' | 'Ŝ' => Some("S"),
+        'ś' | 'š' | 'ş' | 'ŝ' => Some("s"),
+        'Ź' | 'Ż' | 'Ž' => Some("Z"),
+        'ź' | 'ż' | 'ž' => Some("z"),
+        // Other common European Latin letters.
+        'Ď' | 'Đ' => Some("D"),
+        'ď' | 'đ' => Some("d"),
+        'Ğ' | 'Ĝ' | 'Ģ' => Some("G"),
+        'ğ' | 'ĝ' | 'ģ' => Some("g"),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ī' | 'İ' => Some("I"),
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'ı' => Some("i"),
+        'Ř' | 'Ŕ' => Some("R"),
+        'ř' | 'ŕ' => Some("r"),
+        'Ť' | 'Ţ' => Some("T"),
+        'ť' | 'ţ' => Some("t"),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ů' | 'Ű' | 'Ū' => Some("U"),
+        'ù' | 'ú' | 'û' | 'ü' | 'ů' | 'ű' | 'ū' => Some("u"),
+        'Ý' | 'Ÿ' => Some("Y"),
+        'ý' | 'ÿ' => Some("y"),
+        'ß' => Some("ss"),
+        'Æ' => Some("AE"),
+        'æ' => Some("ae"),
+        'Œ' => Some("OE"),
+        'œ' => Some("oe"),
+        // Typographic punctuation common in track titles.
+        '‘' | '’' | '‚' | '′' => Some("'"),
+        '“' | '”' | '„' | '«' | '»' | '″' => Some("\""),
+        '–' | '—' | '−' | '‐' | '‑' | '·' | '•' => Some("-"),
+        '×' => Some("x"),
+        _ => None,
+    }
+}
+
 /// Adds a small burn-in shift `delta` to an unsigned base coordinate.
 fn shift(base: usize, delta: isize) -> isize {
     isize::try_from(base).unwrap_or(0) + delta
 }
-
-/// Height of one unscaled glyph in pixels.
-const GLYPH_HEIGHT: usize = 7;
-
-/// Width of one unscaled glyph in pixels (excluding inter-character spacing).
-const GLYPH_WIDTH: usize = 5;
-
-/// Horizontal advance per unscaled character (`5` glyph + `1` gap).
-const GLYPH_ADVANCE: usize = 6;
 
 /// Formats one metric value compactly for a 62-pixel OLED column.
 fn format_metric(metric: OledMetric, snapshot: &OledSnapshot) -> String {
@@ -382,6 +753,7 @@ fn format_metric(metric: OledMetric, snapshot: &OledSnapshot) -> String {
             Some(temp) => format!("GPU {temp}°C"),
             None => "GPU --°C".to_owned(),
         },
+        OledMetric::NowPlaying => String::new(),
     }
 }
 
@@ -451,11 +823,40 @@ impl Bitmap {
             cursor_x += advance;
         }
     }
+
+    /// Draws unscaled `text` clipped horizontally to `[clip_left, clip_right)`.
+    fn draw_text_clipped(
+        &mut self,
+        start_x: isize,
+        start_y: isize,
+        text: &str,
+        clip_left: isize,
+        clip_right: isize,
+    ) {
+        let mut cursor_x = start_x;
+        let advance = isize::try_from(GLYPH_ADVANCE).unwrap_or(0);
+        for ch in text.chars() {
+            let rows = glyph(ch);
+            for (row_idx, &bits) in rows.iter().enumerate() {
+                let row_offset = isize::try_from(row_idx).unwrap_or(0);
+                for col_idx in 0..GLYPH_WIDTH {
+                    if (bits >> (GLYPH_WIDTH - 1 - col_idx)) & 1 != 0 {
+                        let px = cursor_x + isize::try_from(col_idx).unwrap_or(0);
+                        if px >= clip_left && px < clip_right {
+                            self.set_pixel_signed(px, start_y + row_offset);
+                        }
+                    }
+                }
+            }
+            cursor_x += advance;
+        }
+    }
 }
 
 /// Returns a 5×7 monochrome glyph (bits `4..=0` from left to right).
 const fn glyph(ch: char) -> [u8; GLYPH_HEIGHT] {
     match ch {
+        ' ' => [0x00; GLYPH_HEIGHT],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
@@ -469,17 +870,99 @@ const fn glyph(ch: char) -> [u8; GLYPH_HEIGHT] {
         'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x09, 0x08, 0x1E, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        _ => symbol_glyph(ch),
+    }
+}
+
+/// Returns a 5×7 monochrome glyph for punctuation and symbols.
+const fn symbol_glyph(ch: char) -> [u8; GLYPH_HEIGHT] {
+    match ch {
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '"' => [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
         '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '?' => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '`' => [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
         '°' => [0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00],
-        _ => [0x00; GLYPH_HEIGHT],
+        ELLIPSIS_GLYPH => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15],
+        PLAY_GLYPH => [0x10, 0x18, 0x1C, 0x1E, 0x1C, 0x18, 0x10],
+        PAUSE_GLYPH => [0x1B, 0x1B, 0x1B, 0x1B, 0x1B, 0x1B, 0x1B],
+        _ => [0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
     }
 }
 
@@ -492,12 +975,16 @@ mod tests {
         let mut config = OledConfig::default();
         assert_eq!(config.metrics().len(), 4);
 
-        // Fifth metric cannot be enabled until another is turned off.
+        // Fifth regular stat cannot be enabled until another is turned off,
+        // but NowPlaying does not consume a stat slot.
         assert!(!config.toggle_metric(OledMetric::GpuTemp));
-        assert_eq!(config.metrics().len(), 4);
+        assert_eq!(config.stat_count(), 4);
+        assert!(config.toggle_metric(OledMetric::NowPlaying));
+        assert!(config.contains(OledMetric::NowPlaying));
+        assert_eq!(config.stat_count(), 4);
 
         assert!(config.toggle_metric(OledMetric::Clock));
-        assert_eq!(config.metrics().len(), 3);
+        assert_eq!(config.stat_count(), 3);
         assert!(config.toggle_metric(OledMetric::GpuTemp));
         assert!(config.contains(OledMetric::GpuTemp));
     }
@@ -510,6 +997,11 @@ mod tests {
         let battery_only =
             OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::DeviceBattery]);
         assert_eq!(battery_only.cadence(), OledCadence::EventOnly);
+
+        let now_playing_only =
+            OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::NowPlaying]);
+        assert_eq!(now_playing_only.cadence(), OledCadence::EventOnly);
+        assert!(!OledMetric::NowPlaying.needs_polling());
 
         let clock_and_battery = OledConfig::new(
             true,
@@ -530,12 +1022,136 @@ mod tests {
     }
 
     #[test]
+    fn now_playing_debug_omits_title_and_artist() {
+        let track = OledNowPlaying {
+            title: "Secret Track".to_owned(),
+            artist: "Private Artist".to_owned(),
+            state: OledPlaybackState::Paused,
+        };
+
+        let formatted = format!("{track:?}");
+
+        assert!(!formatted.contains("Secret"));
+        assert!(!formatted.contains("Private"));
+        assert!(formatted.contains("Paused"));
+    }
+
+    #[test]
     fn render_oled_frame_with_no_metrics_is_blank() {
         let config = OledConfig::new(true, OledInterval::Ms2000, Vec::new());
 
         let frame = render_oled_frame_shifted(&config, &OledSnapshot::default(), 0);
 
         assert!(frame.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn render_oled_frame_now_playing_falls_back_to_other_metrics_when_idle() {
+        let with_now_playing = OledConfig::new(
+            true,
+            OledInterval::Ms2000,
+            vec![OledMetric::NowPlaying, OledMetric::Clock],
+        );
+        let clock_only = OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::Clock]);
+        let snapshot = OledSnapshot {
+            clock: Some((21, 30)),
+            ..OledSnapshot::default()
+        };
+
+        let fallback = render_oled_frame_shifted(&with_now_playing, &snapshot, 0);
+        let expected = render_oled_frame_shifted(&clock_only, &snapshot, 0);
+
+        assert_eq!(fallback, expected);
+    }
+
+    #[test]
+    fn render_oled_frame_now_playing_alone_is_blank_when_idle() {
+        let config = OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::NowPlaying]);
+
+        let frame = render_oled_frame_shifted(&config, &OledSnapshot::default(), 0);
+
+        assert!(frame.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn render_oled_frame_now_playing_draws_play_and_pause_differently() {
+        let config = OledConfig::new(
+            true,
+            OledInterval::Ms2000,
+            vec![OledMetric::NowPlaying, OledMetric::Clock],
+        );
+        let playing = OledSnapshot {
+            clock: Some((21, 30)),
+            now_playing: Some(OledNowPlaying {
+                title: "Żółć i Łąka".to_owned(),
+                artist: "Zespół Ćma".to_owned(),
+                state: OledPlaybackState::Playing,
+            }),
+            ..OledSnapshot::default()
+        };
+        let paused = OledSnapshot {
+            now_playing: Some(OledNowPlaying {
+                title: "Żółć i Łąka".to_owned(),
+                artist: "Zespół Ćma".to_owned(),
+                state: OledPlaybackState::Paused,
+            }),
+            ..playing.clone()
+        };
+
+        let playing_frame = render_oled_frame_shifted(&config, &playing, 0);
+        let paused_frame = render_oled_frame_shifted(&config, &paused, 0);
+
+        assert!(playing_frame.iter().any(|&byte| byte != 0));
+        assert_ne!(playing_frame, paused_frame);
+    }
+
+    #[test]
+    fn normalize_oled_text_folds_polish_diacritics_and_truncates_cleanly() {
+        assert_eq!(
+            normalize_oled_text("Zażółć gęślą jaźń — ĄĆĘŁŃÓŚŹŻ"),
+            "Zazolc gesla jazn - ACELNOSZZ"
+        );
+        assert_eq!(
+            truncate_oled_text("A Very Long Track Name Indeed", NOW_PLAYING_MAX_CHARS),
+            "A Very Long Track\u{2026}"
+        );
+        assert_eq!(truncate_oled_text("Short", NOW_PLAYING_MAX_CHARS), "Short");
+    }
+
+    #[test]
+    fn now_playing_scroll_runs_one_pass_for_long_playing_track_and_stops() {
+        let start = Instant::now();
+        let short = OledNowPlaying {
+            title: "Short Title".to_owned(),
+            artist: "Artist".to_owned(),
+            state: OledPlaybackState::Playing,
+        };
+        assert_eq!(NowPlayingScroll::start(&short, start), None);
+
+        let paused_long = OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Paused,
+        };
+        assert_eq!(NowPlayingScroll::start(&paused_long, start), None);
+
+        let long = OledNowPlaying {
+            state: OledPlaybackState::Playing,
+            ..paused_long
+        };
+        let mut scroll = NowPlayingScroll::start(&long, start).unwrap();
+        assert_eq!(scroll.offset(), None);
+
+        let mut now = scroll.next_due();
+        let mut saw_moving = false;
+        let mut steps = 0;
+        while scroll.advance(now) {
+            saw_moving |= scroll.offset().is_some_and(|px| px > 0);
+            now = scroll.next_due();
+            steps += 1;
+            assert!(steps < 500, "one-shot scroll must terminate");
+        }
+        assert!(saw_moving);
     }
 
     #[test]
@@ -556,6 +1172,7 @@ mod tests {
             ram_percent: Some(48),
             device_battery_percent: Some(85),
             clock: None,
+            now_playing: None,
         };
 
         let first = render_oled_frame_shifted(&config, &snapshot, 0);
@@ -597,10 +1214,16 @@ mod tests {
             ram_percent: Some(100),
             device_battery_percent: Some(100),
             clock: Some((23, 59)),
+            now_playing: Some(OledNowPlaying {
+                title: "A Very Long Track Title With Diacritics Żółć".to_owned(),
+                artist: "An Equally Long Artist Name For Truncation".to_owned(),
+                state: OledPlaybackState::Playing,
+            }),
         };
         let layouts = [
             vec![OledMetric::GpuTemp],
             vec![OledMetric::Clock],
+            vec![OledMetric::NowPlaying],
             vec![OledMetric::GpuTemp, OledMetric::DeviceBattery],
             vec![
                 OledMetric::GpuTemp,
@@ -618,10 +1241,15 @@ mod tests {
             let config = OledConfig::new(true, OledInterval::Ms2000, metrics.clone());
             let mut frames = Vec::new();
             for (step, &(dx, dy)) in OLED_SHIFT_OFFSETS.iter().enumerate() {
-                let bitmap = render_into_bitmap(&config, &worst_case, dx, dy);
+                let bitmap = render_into_bitmap(&config, &worst_case, dx, dy, None);
                 assert_eq!(
                     bitmap.clipped, 0,
                     "layout {metrics:?} clipped at shift step {step} ({dx}, {dy})"
+                );
+                let scrolled = render_into_bitmap(&config, &worst_case, dx, dy, Some(24));
+                assert_eq!(
+                    scrolled.clipped, 0,
+                    "scrolled layout {metrics:?} clipped at shift step {step} ({dx}, {dy})"
                 );
                 frames.push(render_oled_frame_shifted(&config, &worst_case, step));
             }

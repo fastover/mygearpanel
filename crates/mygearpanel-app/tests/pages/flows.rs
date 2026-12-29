@@ -2806,6 +2806,13 @@ fn keyboard_oled_interval_and_metrics_change_by_mouse_and_keyboard() {
     let cfg = app.model().preferences.oled_config(key);
     assert!(cfg.contains(OledMetric::GpuTemp));
     assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
+
+    // "Now playing" has its own switch and can be toggled even when all 4 stats are active.
+    app.click(strings.oled_metric_now_playing);
+    let cfg = app.model().preferences.oled_config(key);
+    assert!(cfg.contains(OledMetric::NowPlaying));
+    assert_eq!(cfg.stat_count(), 4);
+    assert_eq!(app.effects(), [Effect::UpdateOled(key, cfg)]);
 }
 
 #[test]

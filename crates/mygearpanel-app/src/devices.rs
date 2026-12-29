@@ -60,6 +60,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,9 +85,12 @@ use crate::data_file::{
 use crate::effects::LightsPicture;
 use crate::indicators::IndicatorStates;
 use crate::keyboard_macros::KeyboardMacros;
+#[cfg(windows)]
+use crate::oled::OledPlaybackState;
 use crate::oled::{
-    OLED_BITMAP_LEN, OLED_SHIFT_INTERVAL, OLED_SHIFT_OFFSETS, OledCadence, OledConfig,
-    OledInterval, OledMetric, OledPicture, OledSnapshot, render_oled_frame_shifted,
+    NowPlayingScroll, OLED_BITMAP_LEN, OLED_SHIFT_INTERVAL, OLED_SHIFT_OFFSETS, OledCadence,
+    OledConfig, OledInterval, OledMetric, OledNowPlaying, OledPicture, OledSnapshot,
+    render_oled_frame_scrolled,
 };
 use crate::settings_store::{DeviceKey, SettingsStore};
 use crate::simulated::{SimulatedEnvironment, SimulatedMice};
@@ -728,6 +733,21 @@ pub trait Environment {
     /// Releases individual OS telemetry resources no longer needed by any
     /// active OLED display.
     fn release_unused_telemetry(&mut self, _keep_cpu_load: bool, _keep_gpu_temp: bool) {}
+
+    /// Starts watching Windows media controls for the currently playing track.
+    /// Returns whether watching started. The default cannot.
+    fn start_watching_media(&mut self) -> bool {
+        false
+    }
+
+    /// Stops watching Windows media controls and releases its resources.
+    fn stop_watching_media(&mut self) {}
+
+    /// Returns the latest track reported by the media watcher, or `None` when
+    /// nothing is playing or watching is off.
+    fn now_playing(&mut self) -> Option<OledNowPlaying> {
+        None
+    }
 }
 
 /// Why [`Environment::wait`] returned.
@@ -739,6 +759,35 @@ pub enum WaitOutcome {
     Command,
     /// The timeout passed.
     Timeout,
+}
+
+/// Latest track reported by the Windows media watcher.
+///
+/// `Debug` omits the track metadata so titles and artists never reach logs.
+#[cfg(windows)]
+#[derive(Default)]
+struct NewestMedia {
+    current: Mutex<Option<OledNowPlaying>>,
+}
+
+#[cfg(windows)]
+impl NewestMedia {
+    fn put(&self, track: Option<OledNowPlaying>) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = track;
+        }
+    }
+
+    fn get(&self) -> Option<OledNowPlaying> {
+        self.current.lock().ok().and_then(|guard| guard.clone())
+    }
+}
+
+#[cfg(windows)]
+impl fmt::Debug for NewestMedia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewestMedia").finish_non_exhaustive()
+    }
 }
 
 /// The real system: HID discovery, the Windows process list and the
@@ -760,6 +809,9 @@ pub struct SystemEnvironment {
     /// Listens to the default output while an effect follows it.
     #[cfg(windows)]
     sound: Option<(mygearpanel_win::OutputSound, Arc<NewestLevels>)>,
+    /// Watches Windows media controls while an OLED display shows Now Playing.
+    #[cfg(windows)]
+    media: Option<(mygearpanel_win::MediaWatcher, Arc<NewestMedia>)>,
 }
 
 impl SystemEnvironment {
@@ -788,6 +840,8 @@ impl SystemEnvironment {
             telemetry: mygearpanel_win::SystemTelemetry::new(),
             #[cfg(windows)]
             sound: None,
+            #[cfg(windows)]
+            media: None,
         }
     }
 }
@@ -943,6 +997,37 @@ impl Environment for SystemEnvironment {
     #[cfg(windows)]
     fn release_unused_telemetry(&mut self, keep_cpu_load: bool, keep_gpu_temp: bool) {
         self.telemetry.release_unused(keep_cpu_load, keep_gpu_temp);
+    }
+
+    #[cfg(windows)]
+    fn start_watching_media(&mut self) -> bool {
+        self.stop_watching_media();
+        let newest = Arc::new(NewestMedia::default());
+        let (slot, wake) = (Arc::clone(&newest), Arc::clone(&self.wake));
+        let watcher = mygearpanel_win::MediaWatcher::start(move |track| {
+            let converted = track.map(|track| OledNowPlaying {
+                title: track.title,
+                artist: track.artist,
+                state: match track.state {
+                    mygearpanel_win::PlaybackState::Playing => OledPlaybackState::Playing,
+                    mygearpanel_win::PlaybackState::Paused => OledPlaybackState::Paused,
+                },
+            });
+            slot.put(converted);
+            wake.set();
+        });
+        self.media = watcher.ok().map(|watcher| (watcher, newest));
+        self.media.is_some()
+    }
+
+    #[cfg(windows)]
+    fn stop_watching_media(&mut self) {
+        self.media = None;
+    }
+
+    #[cfg(windows)]
+    fn now_playing(&mut self) -> Option<OledNowPlaying> {
+        self.media.as_ref().and_then(|(_, newest)| newest.get())
     }
 }
 
@@ -1123,8 +1208,9 @@ enum OledDirty {
     /// No immediate redraw needed.
     #[default]
     None,
-    /// Only device battery changed: redraw using the cached OS telemetry sample.
-    BatteryOnly,
+    /// Only an event-driven metric (battery or media) changed: redraw using
+    /// the cached OS telemetry sample.
+    EventOnly,
     /// Configuration, connection or session changed: sample OS telemetry now.
     Full,
 }
@@ -1558,8 +1644,18 @@ pub struct Worker<E, S> {
     /// Virtual-key codes of the keys whose release Windows did not take. They
     /// are sent again after an unlock and before anything else is sent.
     unsent_ups: Vec<u16>,
-    /// Cached OS telemetry sample reused on battery-only redraws between polls.
+    /// Cached OS telemetry sample reused on event-only redraws between polls.
     last_telemetry: WorkerTelemetrySample,
+    /// Whether Windows media controls are currently being watched.
+    watching_media: bool,
+    /// Whether starting the media watcher may be attempted again.
+    may_watch_media: bool,
+    /// Latest track reported by the media watcher (`Debug` omits title/artist).
+    last_now_playing: Option<OledNowPlaying>,
+    /// Active one-shot horizontal scroll pass for a long track title or artist.
+    now_playing_scroll: Option<NowPlayingScroll>,
+    /// Whether the current track has already finished its one-shot scroll pass.
+    now_playing_scrolled: bool,
     /// Whether the desktop is locked or the computer asleep.
     session_state: SessionState,
     /// What the user sees of the app.
@@ -1652,6 +1748,11 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             may_listen: true,
             unsent_ups: Vec::new(),
             last_telemetry: WorkerTelemetrySample::default(),
+            watching_media: false,
+            may_watch_media: true,
+            last_now_playing: None,
+            now_playing_scroll: None,
+            now_playing_scrolled: false,
             session_state: SessionState::Active,
             shown: Shown::default(),
             on_taskbar: BTreeSet::new(),
@@ -1963,6 +2064,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.save_retry.due,
             self.retries.due,
             restart_ends,
+            self.now_playing_scroll.map(NowPlayingScroll::next_due),
         ]
         .into_iter()
         .chain(self.slots.iter().map(Slot::forget_at))
@@ -2006,6 +2108,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         if before != state {
             // After a failure the unlock is a new chance.
             self.may_listen |= state.is_active();
+            self.may_watch_media |= state.is_active();
             for index in 0..self.slots.len() {
                 self.slots[index].controlled.forgive();
                 self.slots[index].controlled.refresh();
@@ -2021,6 +2124,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 }
                 self.last_telemetry = WorkerTelemetrySample::default();
                 self.environment.release_telemetry();
+                self.stop_watching_media();
                 self.stop_asking();
             } else {
                 self.send_unsent_ups();
@@ -2062,6 +2166,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             Command::Restore { device, task } => self.begin_restore(device, task),
             Command::SetOled(key, config) => {
                 let off = config.cadence() == OledCadence::Off;
+                self.may_watch_media = true;
                 self.oled_configs.insert(key, config);
                 if let Some(slot) = self.slots.iter_mut().find(|slot| slot.key == key) {
                     if off {
@@ -3099,6 +3204,17 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         }
     }
 
+    /// Stops the media watcher and clears cached track state.
+    fn stop_watching_media(&mut self) {
+        if self.watching_media {
+            self.environment.stop_watching_media();
+            self.watching_media = false;
+        }
+        self.last_now_playing = None;
+        self.now_playing_scroll = None;
+        self.now_playing_scrolled = false;
+    }
+
     /// Marks OLED slots displaying device battery dirty so they redraw on the
     /// battery event without waiting for a timer.
     fn mark_battery_oleds_dirty(&mut self) {
@@ -3111,16 +3227,107 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     .get(&slot.key)
                     .is_some_and(|cfg| cfg.enabled && cfg.contains(OledMetric::DeviceBattery))
             {
-                slot.oled_dirty = OledDirty::BatteryOnly;
+                slot.oled_dirty = OledDirty::EventOnly;
+            }
+        }
+    }
+
+    /// Starts or stops the Windows media watcher according to active OLED
+    /// configs, advances any active one-shot scroll pass, marks affected slots
+    /// dirty on track or scroll changes and returns whether a non-empty track
+    /// is currently active.
+    fn sync_media_watcher(&mut self, now: Instant) -> bool {
+        let any_needs_media = self.slots.iter().any(|slot| {
+            slot.connected
+                && slot.device.is_some()
+                && slot.capabilities.oled.is_some()
+                && self
+                    .oled_configs
+                    .get(&slot.key)
+                    .is_some_and(|cfg| cfg.enabled && cfg.contains(OledMetric::NowPlaying))
+        });
+        if any_needs_media {
+            if !self.watching_media && self.may_watch_media {
+                self.watching_media = self.environment.start_watching_media();
+                self.may_watch_media = self.watching_media;
+            }
+            let current_media = if self.watching_media {
+                self.environment.now_playing()
+            } else {
+                None
+            };
+            if current_media != self.last_now_playing {
+                let track_changed = self
+                    .last_now_playing
+                    .as_ref()
+                    .map(|track| (&track.title, &track.artist))
+                    != current_media
+                        .as_ref()
+                        .map(|track| (&track.title, &track.artist));
+                let became_idle = self
+                    .last_now_playing
+                    .as_ref()
+                    .is_some_and(OledNowPlaying::has_text)
+                    && !current_media.as_ref().is_some_and(OledNowPlaying::has_text);
+                if track_changed {
+                    self.now_playing_scrolled = false;
+                    self.now_playing_scroll = None;
+                }
+                if let Some(track) = current_media
+                    .as_ref()
+                    .filter(|track| track.state == crate::oled::OledPlaybackState::Playing)
+                {
+                    if !self.now_playing_scrolled && self.now_playing_scroll.is_none() {
+                        self.now_playing_scroll = NowPlayingScroll::start(track, now);
+                    }
+                } else {
+                    self.now_playing_scroll = None;
+                }
+                self.last_now_playing = current_media;
+                self.mark_now_playing_oleds_dirty(became_idle);
+            } else if let Some(mut scroll) = self.now_playing_scroll
+                && now >= scroll.next_due()
+            {
+                if scroll.advance(now) {
+                    self.now_playing_scroll = Some(scroll);
+                } else {
+                    self.now_playing_scroll = None;
+                    self.now_playing_scrolled = true;
+                }
+                self.mark_now_playing_oleds_dirty(false);
+            }
+        } else {
+            self.stop_watching_media();
+        }
+        self.last_now_playing
+            .as_ref()
+            .is_some_and(OledNowPlaying::has_text)
+    }
+
+    /// Marks connected OLED slots with Now Playing enabled as dirty.
+    fn mark_now_playing_oleds_dirty(&mut self, full: bool) {
+        for slot in &mut self.slots {
+            if slot.connected
+                && slot.capabilities.oled.is_some()
+                && self
+                    .oled_configs
+                    .get(&slot.key)
+                    .is_some_and(|cfg| cfg.enabled && cfg.contains(OledMetric::NowPlaying))
+            {
+                if full {
+                    slot.oled_dirty = OledDirty::Full;
+                } else if slot.oled_dirty == OledDirty::None {
+                    slot.oled_dirty = OledDirty::EventOnly;
+                }
             }
         }
     }
 
     /// Updates active OLED displays that are due or dirty, enforcing the
     /// stay-light rules (0 wakeups when off, disconnected, locked, or asleep;
-    /// once per 5 minutes for battery-only burn-in shift; once per minute for
+    /// once per 5 minutes for event-only burn-in shift; once per minute for
     /// clock-only; at most every 2 s for CPU/RAM/GPU; unchanged frames are
-    /// never re-sent; battery events reuse the cached OS telemetry sample).
+    /// never re-sent; event-only redraws reuse the cached OS telemetry sample).
     fn refresh_oleds(&mut self, now: Instant) {
         if !self.session_state.is_active() {
             for slot in &mut self.slots {
@@ -3129,8 +3336,10 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             }
             self.last_telemetry = WorkerTelemetrySample::default();
             self.environment.release_telemetry();
+            self.stop_watching_media();
             return;
         }
+        let has_active_media = self.sync_media_watcher(now);
         let mut any_needs_os_telemetry = false;
         let mut keep_cpu_load = false;
         let mut keep_gpu_temp = false;
@@ -3147,28 +3356,36 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 slot.oled_shift_due = None;
                 continue;
             };
-            let cadence = config.cadence();
-            if cadence == OledCadence::Off {
+            let base_cadence = config.cadence();
+            if base_cadence == OledCadence::Off {
                 slot.oled_next_due = None;
                 slot.oled_shift_due = None;
                 continue;
             }
+            let showing_media = has_active_media && config.contains(OledMetric::NowPlaying);
+            let cadence = if showing_media {
+                OledCadence::EventOnly
+            } else {
+                base_cadence
+            };
             if matches!(cadence, OledCadence::Minute | OledCadence::Poll(_)) {
                 any_needs_os_telemetry = true;
             }
-            keep_cpu_load |= config.contains(OledMetric::CpuLoad);
-            keep_gpu_temp |= config.contains(OledMetric::GpuTemp);
+            if !showing_media {
+                keep_cpu_load |= config.contains(OledMetric::CpuLoad);
+                keep_gpu_temp |= config.contains(OledMetric::GpuTemp);
+            }
             let timer_due = slot.oled_next_due.is_some_and(|due| now >= due);
             let shift_due = slot.oled_shift_due.is_some_and(|due| now >= due);
             let sample_due = slot.oled_dirty == OledDirty::Full
                 || (timer_due && matches!(cadence, OledCadence::Minute | OledCadence::Poll(_)));
-            if !sample_due && slot.oled_dirty != OledDirty::BatteryOnly && !shift_due {
+            if !sample_due && slot.oled_dirty != OledDirty::EventOnly && !shift_due {
                 continue;
             }
-            if sample_due {
+            if sample_due && !showing_media {
                 add_oled_metrics_to_request(config, &mut request);
             }
-            due_slots.push((index, sample_due));
+            due_slots.push((index, sample_due, cadence));
         }
         if any_needs_os_telemetry {
             if !keep_cpu_load {
@@ -3210,7 +3427,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
 
     /// Renders and sends updated OLED frames for each due slot, dropping any
     /// keyboard handle whose write fails with a link error.
-    fn render_due_oled_slots(&mut self, due_slots: Vec<(usize, bool)>, now: Instant) {
+    fn render_due_oled_slots(&mut self, due_slots: Vec<(usize, bool, OledCadence)>, now: Instant) {
         let battery_percent = self.oled_battery();
         let snapshot = OledSnapshot {
             gpu_temp_c: self.last_telemetry.gpu_temp_c,
@@ -3218,15 +3435,18 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             ram_percent: self.last_telemetry.ram_percent,
             device_battery_percent: battery_percent,
             clock: self.last_telemetry.clock.map(|(h, m, _)| (h, m)),
+            now_playing: self.last_now_playing.clone(),
         };
         let mut dropped = Vec::new();
-        for (index, sample_due) in due_slots {
+        for (index, sample_due, cadence) in due_slots {
             let Some(config) = self.oled_configs.get(&self.slots[index].key).cloned() else {
                 continue;
             };
             let slot = &mut self.slots[index];
             advance_oled_shift(slot, now);
-            let frame = render_oled_frame_shifted(&config, &snapshot, slot.oled_shift_step);
+            let scroll_px = self.now_playing_scroll.and_then(NowPlayingScroll::offset);
+            let frame =
+                render_oled_frame_scrolled(&config, &snapshot, slot.oled_shift_step, scroll_px);
             slot.oled_dirty = OledDirty::None;
             let changed = slot.oled_last_frame.as_ref() != Some(&frame);
             if changed
@@ -3239,8 +3459,14 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     slot.oled_shift_due = None;
                     dropped.push(index);
                 } else {
-                    slot.oled_next_due =
-                        schedule_oled_slot(slot, &config, self.last_telemetry, sample_due, now);
+                    slot.oled_next_due = schedule_oled_slot(
+                        slot,
+                        &config,
+                        cadence,
+                        self.last_telemetry,
+                        sample_due,
+                        now,
+                    );
                 }
                 continue;
             }
@@ -3249,7 +3475,7 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 slot.oled_shown = true;
             }
             slot.oled_next_due =
-                schedule_oled_slot(slot, &config, self.last_telemetry, sample_due, now);
+                schedule_oled_slot(slot, &config, cadence, self.last_telemetry, sample_due, now);
         }
         for index in dropped {
             self.drop_handle(index);
@@ -3485,16 +3711,16 @@ fn advance_oled_shift(slot: &mut Slot, now: Instant) {
 }
 
 /// Computes the next OLED deadline for `slot`, keeping the existing poll
-/// deadline on battery-only redraws and doing a 2 s first follow-up after the
+/// deadline on event-only redraws and doing a 2 s first follow-up after the
 /// initial CPU tick baseline.
 fn schedule_oled_slot(
     slot: &mut Slot,
     config: &OledConfig,
+    cadence: OledCadence,
     sample: WorkerTelemetrySample,
     sample_due: bool,
     now: Instant,
 ) -> Option<Instant> {
-    let cadence = config.cadence();
     if cadence == OledCadence::EventOnly {
         return slot.oled_shift_due;
     }
@@ -4362,6 +4588,11 @@ mod tests {
         slept: u64,
         /// How long nobody has used the computer.
         idle: Option<Duration>,
+        /// Fake currently playing media track.
+        media_track: Option<OledNowPlaying>,
+        /// Whether the media watcher is running, and how often it started.
+        watching_media: bool,
+        media_starts: usize,
     }
 
     impl Environment for FakeEnvironment {
@@ -4515,6 +4746,22 @@ mod tests {
 
         fn release_telemetry(&mut self) {
             self.telemetry_released.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn start_watching_media(&mut self) -> bool {
+            self.media_starts += 1;
+            self.watching_media = true;
+            true
+        }
+
+        fn stop_watching_media(&mut self) {
+            assert!(self.watching_media, "media is not being watched");
+            self.watching_media = false;
+        }
+
+        fn now_playing(&mut self) -> Option<OledNowPlaying> {
+            assert!(self.watching_media, "media is not being watched");
+            self.media_track.clone()
         }
     }
 
@@ -7605,6 +7852,220 @@ mod tests {
         });
         harness.turn_at(Duration::from_secs(5));
         assert_eq!(oled.frames().len(), 2);
+    }
+
+    #[test]
+    fn oled_now_playing_watches_only_when_enabled_active_and_falls_back_when_idle() {
+        use crate::oled::{OledConfig, OledInterval, OledMetric, OledPlaybackState};
+
+        let dir = TempDir::new("oled-now-playing");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        harness.set_telemetry(WorkerTelemetrySample {
+            gpu_temp_c: Some(60),
+            ..WorkerTelemetrySample::default()
+        });
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+        assert!(!harness.worker.environment.watching_media);
+
+        // Enable NowPlaying + GpuTemp while a track is playing: watcher starts,
+        // track is rendered, and GPU telemetry is NOT polled while media plays.
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Secret Song".to_owned(),
+            artist: "Hidden Artist".to_owned(),
+            state: OledPlaybackState::Playing,
+        });
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                OledConfig::new(
+                    true,
+                    OledInterval::Ms2000,
+                    vec![OledMetric::NowPlaying, OledMetric::GpuTemp],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+
+        assert!(harness.worker.environment.watching_media);
+        assert_eq!(harness.worker.environment.media_starts, 1);
+        assert_eq!(harness.telemetry_calls(), 0);
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(wait_timeouts(&harness), [Some(OLED_SHIFT_INTERVAL)]);
+
+        // When media stops, screen falls back to GPU temp and polls at interval.
+        harness.worker.environment.media_track = None;
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(harness.telemetry_calls(), 1);
+        assert_eq!(oled.frames().len(), 2);
+        assert_ne!(oled.frames()[0], oled.frames()[1]);
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(Duration::from_secs(2)))
+        );
+
+        // Locking the desktop stops the media watcher; unlocking restarts it.
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Locked))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(3));
+        assert!(!harness.worker.environment.watching_media);
+
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Active))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(4));
+        assert!(harness.worker.environment.watching_media);
+        assert_eq!(harness.worker.environment.media_starts, 2);
+
+        // Turning OLED off stops the media watcher cleanly.
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                OledConfig::new(
+                    false,
+                    OledInterval::Ms2000,
+                    vec![OledMetric::NowPlaying, OledMetric::GpuTemp],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(5));
+        assert!(!harness.worker.environment.watching_media);
+    }
+
+    #[test]
+    fn oled_now_playing_long_title_scrolls_once_then_sleeps_until_burn_in_shift() {
+        use crate::oled::{
+            NOW_PLAYING_SCROLL_START_PAUSE, OledConfig, OledInterval, OledMetric, OledPlaybackState,
+        };
+
+        let dir = TempDir::new("oled-now-playing-scroll");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Playing,
+        });
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::NowPlaying]),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(NOW_PLAYING_SCROLL_START_PAUSE))
+        );
+
+        // Advance through the one-shot scroll pass until it finishes.
+        let mut elapsed = Duration::from_secs(1);
+        for _ in 0..100 {
+            let Some(Some(timeout)) = wait_timeouts(&harness).last().copied() else {
+                break;
+            };
+            if timeout >= Duration::from_secs(60) {
+                break;
+            }
+            elapsed += timeout;
+            harness.turn_at(elapsed);
+        }
+
+        // More than one frame was drawn during the scroll, and once done the
+        // worker returns to sleeping until the 5-minute burn-in shift.
+        assert!(oled.frames().len() > 2);
+        assert!(harness.worker.now_playing_scroll.is_none());
+        assert!(
+            wait_timeouts(&harness)
+                .last()
+                .copied()
+                .flatten()
+                .is_some_and(|timeout| timeout >= Duration::from_mins(4))
+        );
+    }
+
+    #[test]
+    fn oled_now_playing_scrolls_when_paused_track_starts_playing_and_not_again() {
+        use crate::oled::{
+            NOW_PLAYING_SCROLL_START_PAUSE, OledConfig, OledInterval, OledMetric, OledPlaybackState,
+        };
+
+        let dir = TempDir::new("oled-now-playing-paused-then-play");
+        let mut harness = Harness::new(&dir.file(), SettingsStore::default());
+        let (keyboard, _oled) = FakeOledKeyboard::boxed();
+        harness.will_find(vec![keyboard]);
+        harness.worker.start(harness.start);
+
+        // Turn on while a long track is paused: no scroll yet.
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Paused,
+        });
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                OledConfig::new(true, OledInterval::Ms2000, vec![OledMetric::NowPlaying]),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(1));
+        assert!(harness.worker.now_playing_scroll.is_none());
+
+        // Press play on the same track: the one-shot scroll pass now starts.
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Playing,
+        });
+        harness.turn_at(Duration::from_secs(2));
+        assert!(harness.worker.now_playing_scroll.is_some());
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(NOW_PLAYING_SCROLL_START_PAUSE))
+        );
+
+        // Advance until the one-shot pass completes.
+        let mut elapsed = Duration::from_secs(2);
+        for _ in 0..100 {
+            let Some(Some(timeout)) = wait_timeouts(&harness).last().copied() else {
+                break;
+            };
+            if timeout >= Duration::from_secs(60) {
+                break;
+            }
+            elapsed += timeout;
+            harness.turn_at(elapsed);
+        }
+        assert!(harness.worker.now_playing_scroll.is_none());
+        assert!(harness.worker.now_playing_scrolled);
+
+        // Pausing and resuming the same track after its pass does not re-scroll.
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Paused,
+        });
+        elapsed += Duration::from_secs(1);
+        harness.turn_at(elapsed);
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Długość dźwięku samotności".to_owned(),
+            artist: "Myslovitz".to_owned(),
+            state: OledPlaybackState::Playing,
+        });
+        elapsed += Duration::from_secs(1);
+        harness.turn_at(elapsed);
+        assert!(harness.worker.now_playing_scroll.is_none());
     }
 
     #[test]

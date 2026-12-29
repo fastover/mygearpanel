@@ -1455,6 +1455,16 @@ fn oled_card(
         master
     };
 
+    let now_playing = Switch::new(
+        strings.oled_metric_now_playing,
+        config.contains(OledMetric::NowPlaying),
+    );
+    let now_playing = if enabled && config.enabled {
+        now_playing.on_toggle(Msg::ToggleOledMetric(key, OledMetric::NowPlaying))
+    } else {
+        now_playing
+    };
+
     let selected_interval = OledInterval::ALL
         .iter()
         .position(|&interval| interval == config.interval)
@@ -1467,9 +1477,12 @@ fn oled_card(
     )
     .enabled(enabled && config.enabled);
 
-    let full = config.metrics().len() >= MAX_ACTIVE_METRICS;
+    let full = config.stat_count() >= MAX_ACTIVE_METRICS;
     let mut toggles = Toggles::new();
     for metric in OledMetric::ALL {
+        if metric == OledMetric::NowPlaying {
+            continue;
+        }
         let on = config.contains(metric);
         let can_toggle = enabled && config.enabled && (on || !full);
         let msg = can_toggle.then_some(Msg::ToggleOledMetric(key, metric));
@@ -1490,6 +1503,7 @@ fn oled_card(
     let card = Card::new()
         .title(strings.oled_display)
         .child(master)
+        .child(now_playing)
         .child(metrics.spacing(Space::S))
         .child(interval.spacing(Space::S));
     with_help(card, HelpTopic::Oled, strings.oled_stay_light_hint, help).into()
@@ -1503,6 +1517,7 @@ fn metric_label(metric: OledMetric, strings: &Strings) -> &'static str {
         OledMetric::CpuLoad => strings.oled_metric_cpu_load,
         OledMetric::RamUsage => strings.oled_metric_ram,
         OledMetric::GpuTemp => strings.oled_metric_gpu_temp,
+        OledMetric::NowPlaying => strings.oled_metric_now_playing,
     }
 }
 

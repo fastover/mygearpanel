@@ -47,7 +47,12 @@ preset overwrites the equalizer in the headset, so MyGearPanel saves your own cu
 them: [protocols/steelseries.md](protocols/steelseries.md).
 
 The tab "Lighting" shows the US keyboard in the chosen color and brightness, the tab
-"Display" what MyGearPanel drew last on the small screen. While the keyboard controls itself,
+"Display" what MyGearPanel drew last on the small screen. Besides the clock, battery
+and system load, the display can show the active track ("Show currently playing track")
+from Windows media controls — title, artist and a play/pause sign while media is playing
+or paused (a long title or artist scrolls through once when the track starts and then
+rests), falling back to the other selected values when nothing is active; track names
+stay in memory and are never logged. While the keyboard controls itself,
 you can keep its onboard lighting (whose colors the keyboard does not report, so the
 drawing is not lit) or pick one static color for the whole keyboard. Choosing "Let
 MyGearPanel control it" unlocks per-key colors, up to five profiles kept by MyGearPanel,
