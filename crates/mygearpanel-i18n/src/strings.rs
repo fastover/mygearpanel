@@ -879,7 +879,7 @@ pub struct Strings {
     /// Switch that shows the currently playing media track on the OLED display
     /// instead of stats while media plays: "Show currently playing track".
     pub oled_metric_now_playing: &'static str,
-    /// Explanation of the keyboard display: what its values are, and in the second line
+    /// Explanation of the keyboard display: what its icons show, and in the second line
     /// when it is black.
     pub oled_stay_light_hint: &'static str,
     /// The keyboard shows its own colors and does its own work now.

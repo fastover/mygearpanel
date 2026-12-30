@@ -653,7 +653,9 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   off by default, stored per device under `oled.<vid:pid>.enabled`,
   `oled.<vid:pid>.interval_ms` (`2000`, `5000`, `10000`) and
   `oled.<vid:pid>.metrics` in `app.ini` (`preferences.rs`). The device worker
-  renders 128×40 monochrome bitmaps in `oled.rs` and sends them through
+  renders 128×40 monochrome bitmaps in `oled.rs` (each value labelled with a
+  built-in 7-pixel-tall icon — clock, battery or device kind, CPU chip, RAM
+  stick or thermometer — scaled 2× when shown alone) and sends them through
   `Device::write_oled` only when the pixel buffer changes, shifting the image
   by 1–2 pixels inside the free margins every 5 minutes (`OLED_SHIFT_INTERVAL`)
   to protect against burn-in. Native OS telemetry lives in
@@ -685,7 +687,8 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   known battery devices share a kind), skipping disconnected devices, reusing
   the existing OLED poll wakeup when polled metrics are enabled, and keeping
   the icon and number stable even when another known battery device sleeps
-  (falling back to `BAT` only when at most one battery device is known).
+  (falling back to the generic battery icon when at most one battery device is
+  known).
   Locking the desktop (`WM_WTSSESSION_CHANGE`) or sleeping (`WM_POWERBROADCAST`)
   clears the OLED to black, pauses all updates, releases telemetry and stops
   the media watcher until unlock/resume.
