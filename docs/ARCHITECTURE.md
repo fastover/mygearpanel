@@ -663,7 +663,8 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   (`OLED_SHIFT_INTERVAL`) to protect against burn-in. Native OS telemetry lives
   in `mygearpanel-win/src/telemetry.rs` with zero extra crates (`GetSystemTimes`
   for CPU load, Windows PDH `Thermal Zone Information` counters for CPU
-  temperature when ACPI exposes a readable thermal zone without a kernel driver,
+  temperature when ACPI exposes a readable thermal zone without a kernel driver
+  with a fallback to `Global\HWiNFO_SENS_SM2` shared memory when present,
   `GlobalMemoryStatusEx` for RAM usage, `GetLocalTime` for the clock, and
   dynamically loaded `System32\nvml.dll` for NVIDIA GPU load via
   `nvmlDeviceGetUtilizationRates` and temperature via

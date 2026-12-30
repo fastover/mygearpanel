@@ -4,7 +4,8 @@
 //! dependency or background service:
 //! - CPU load (%) via `GetSystemTimes`
 //! - CPU temperature (°C) via Windows PDH `Thermal Zone Information` counters
-//!   when ACPI exposes a readable thermal zone (driverless, user-mode)
+//!   when ACPI exposes a readable thermal zone, falling back to `HWiNFO` shared
+//!   memory (`Global\HWiNFO_SENS_SM2`) when present (driverless, user-mode)
 //! - RAM usage (%) via `GlobalMemoryStatusEx`
 //! - Local clock (`HH:MM:SS`) via `GetLocalTime`
 //! - NVIDIA GPU load (%) and temperature (°C) via dynamically loaded `nvml.dll`
@@ -13,10 +14,14 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute_copy};
 
 use windows::Win32::Foundation::{
-    ERROR_MOD_NOT_FOUND, ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE,
+    CloseHandle, ERROR_MOD_NOT_FOUND, ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::Memory::{
+    FILE_MAP_READ, MEM_COMMIT, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
+    UnmapViewOfFile, VirtualQuery,
 };
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE,
@@ -40,6 +45,23 @@ const NVML_SUCCESS: u32 = 0;
 /// Plausible range for a reported CPU / ACPI thermal zone temperature (°C).
 const MIN_VALID_CPU_TEMP_C: i16 = 1;
 const MAX_VALID_CPU_TEMP_C: i16 = 130;
+
+/// Active signature at the start of `Global\HWiNFO_SENS_SM2` (`"HWiS"`).
+const HWINFO_ACTIVE_SIGNATURE: &[u8; 4] = b"HWiS";
+
+/// Minimum header size of `HWiNFO_SENSORS_SHARED_MEM2` (through `dwNumReadingElements`).
+const HWINFO_HEADER_MIN_LEN: usize = 44;
+
+/// Minimum reading element size needed to read `tReading`, `szLabelOrig`,
+/// `szUnit`, and `Value` (`f64` at bytes `284..292`).
+const HWINFO_READING_MIN_LEN: usize = 292;
+
+/// `SENSOR_TYPE_TEMP` in `HWiNFO`'s `SENSOR_READING_TYPE` enum.
+const HWINFO_SENSOR_TYPE_TEMP: u32 = 1;
+
+/// Upper bound on bytes copied from `Global\HWiNFO_SENS_SM2` to prevent
+/// excessive allocations on malformed mappings (4 MiB).
+const MAX_HWINFO_SHM_BYTES: usize = 4 * 1024 * 1024;
 
 /// Which native metrics [`SystemTelemetry::sample`] should read.
 #[expect(
@@ -110,7 +132,10 @@ impl SystemTelemetry {
             sample.cpu_load_percent = self.read_cpu_load();
         }
         if request.cpu_temp {
-            sample.cpu_temp_c = self.cpu_thermal.read_cpu_temp();
+            sample.cpu_temp_c = self
+                .cpu_thermal
+                .read_cpu_temp()
+                .or_else(read_hwinfo_cpu_temp_c);
         }
         if request.ram_percent {
             sample.ram_percent = read_ram_percent();
@@ -626,6 +651,206 @@ fn select_cpu_thermal_zone(zones: &[(String, i16)]) -> Option<i16> {
     cpu_max.or_else(|| zones.iter().map(|&(_, temp)| temp).max())
 }
 
+/// Reads CPU temperature in degrees Celsius from the `Global\HWiNFO_SENS_SM2`
+/// shared memory block when present and active.
+///
+/// Copies the needed prefix with volatile reads so concurrent updates by the
+/// writer never create Rust aliasing UB, and returns `None` cleanly if the
+/// mapping is absent, inactive, or contains no recognized CPU temperature.
+fn read_hwinfo_cpu_temp_c() -> Option<i16> {
+    // SAFETY: `w!("Global\\HWiNFO_SENS_SM2")` is a static UTF-16 string and
+    // `FILE_MAP_READ` requests read-only access.
+    let mapping =
+        unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, w!("Global\\HWiNFO_SENS_SM2")) }.ok()?;
+    // SAFETY: `mapping` is a valid file-mapping handle opened with `FILE_MAP_READ`.
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    if view.Value.is_null() {
+        // SAFETY: `mapping` was opened above and is closed once here.
+        let _ = unsafe { CloseHandle(mapping) };
+        return None;
+    }
+    let mut mem_info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `view.Value` is a mapped base address and `mem_info` is a live local.
+    let queried = unsafe {
+        VirtualQuery(
+            Some(view.Value.cast_const()),
+            &raw mut mem_info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    let result = if queried != 0 && mem_info.State == MEM_COMMIT {
+        let region_size = mem_info.RegionSize.min(MAX_HWINFO_SHM_BYTES);
+        // SAFETY: `view.Value` is a committed read-only view of at least
+        // `region_size` bytes, valid until `UnmapViewOfFile` below.
+        let bytes =
+            unsafe { copy_hwinfo_needed_bytes(view.Value.cast::<u8>().cast_const(), region_size) };
+        bytes.and_then(|bytes| parse_hwinfo_cpu_temp_c(&bytes))
+    } else {
+        None
+    };
+    // SAFETY: `view` was returned by `MapViewOfFile` and is unmapped once here.
+    let _ = unsafe { UnmapViewOfFile(view) };
+    // SAFETY: `mapping` was opened above and is closed once here.
+    let _ = unsafe { CloseHandle(mapping) };
+    result
+}
+
+/// Copies the active header and reading section from a mapped `HWiNFO` shared
+/// memory view using volatile byte reads.
+///
+/// # Safety
+///
+/// `base` must point to a committed, readable memory region of at least
+/// `region_size` bytes for the duration of this call.
+unsafe fn copy_hwinfo_needed_bytes(base: *const u8, region_size: usize) -> Option<Vec<u8>> {
+    if region_size < HWINFO_HEADER_MIN_LEN {
+        return None;
+    }
+    let mut header = [0_u8; HWINFO_HEADER_MIN_LEN];
+    for (offset, slot) in header.iter_mut().enumerate() {
+        let ptr = base.wrapping_add(offset);
+        // SAFETY: `offset < HWINFO_HEADER_MIN_LEN <= region_size`, so `ptr`
+        // lies within the mapped view.
+        *slot = unsafe { ptr.read_volatile() };
+    }
+    if &header[0..4] != HWINFO_ACTIVE_SIGNATURE {
+        return None;
+    }
+    let reading_offset = usize::try_from(read_u32_le(&header, 32)?).ok()?;
+    let reading_size = usize::try_from(read_u32_le(&header, 36)?).ok()?;
+    let reading_count = usize::try_from(read_u32_le(&header, 40)?).ok()?;
+    if reading_offset < HWINFO_HEADER_MIN_LEN
+        || reading_size < HWINFO_READING_MIN_LEN
+        || reading_count == 0
+    {
+        return None;
+    }
+    let total_needed = reading_offset.checked_add(reading_size.checked_mul(reading_count)?)?;
+    if total_needed > region_size {
+        return None;
+    }
+    let mut bytes = vec![0_u8; total_needed];
+    bytes[..HWINFO_HEADER_MIN_LEN].copy_from_slice(&header);
+    for (offset, slot) in bytes.iter_mut().enumerate().skip(HWINFO_HEADER_MIN_LEN) {
+        let ptr = base.wrapping_add(offset);
+        // SAFETY: `offset < total_needed <= region_size`, so `ptr` lies within
+        // the mapped view.
+        *slot = unsafe { ptr.read_volatile() };
+    }
+    Some(bytes)
+}
+
+/// Parses a `Global\HWiNFO_SENS_SM2` byte buffer and returns the best CPU
+/// temperature reading in degrees Celsius, if present.
+// [0..4] signature "HWiS"  [32..36] reading offset (LE u32)
+// [36..40] reading element size (LE u32)  [40..44] reading count (LE u32)
+// Each reading element:
+// [0..4] type (1 = temp)  [12..140] szLabelOrig  [268..284] szUnit  [284..292] Value (LE f64)
+fn parse_hwinfo_cpu_temp_c(bytes: &[u8]) -> Option<i16> {
+    if bytes.len() < HWINFO_HEADER_MIN_LEN || &bytes[0..4] != HWINFO_ACTIVE_SIGNATURE {
+        return None;
+    }
+    let reading_offset = usize::try_from(read_u32_le(bytes, 32)?).ok()?;
+    let reading_size = usize::try_from(read_u32_le(bytes, 36)?).ok()?;
+    let reading_count = usize::try_from(read_u32_le(bytes, 40)?).ok()?;
+    if reading_offset < HWINFO_HEADER_MIN_LEN
+        || reading_size < HWINFO_READING_MIN_LEN
+        || reading_count == 0
+    {
+        return None;
+    }
+    let reading_end = reading_offset.checked_add(reading_size.checked_mul(reading_count)?)?;
+    if reading_end > bytes.len() {
+        return None;
+    }
+    let mut best: Option<(u8, i16)> = None;
+    for index in 0..reading_count {
+        let start = reading_offset + index * reading_size;
+        let elem = &bytes[start..start + reading_size];
+        if read_u32_le(elem, 0) != Some(HWINFO_SENSOR_TYPE_TEMP) {
+            continue;
+        }
+        let label = cstr_lossy(&elem[12..140]);
+        let Some(priority) = hwinfo_cpu_temp_priority(&label) else {
+            continue;
+        };
+        let unit = cstr_lossy(&elem[268..284]);
+        let raw_value = read_f64_le(elem, 284)?;
+        let Some(temp_c) = hwinfo_temp_to_celsius(raw_value, &unit) else {
+            continue;
+        };
+        if best.is_none_or(|(best_prio, _)| priority < best_prio) {
+            best = Some((priority, temp_c));
+        }
+    }
+    best.map(|(_, temp_c)| temp_c)
+}
+
+/// Returns the selection priority (lower is better) for an `HWiNFO` English
+/// temperature reading label, or `None` if it is not a CPU temperature.
+fn hwinfo_cpu_temp_priority(label: &str) -> Option<u8> {
+    let lower = label.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "cpu (tctl/tdie)" | "cpu package" => Some(0),
+        "cpu die (average)" | "core max" | "cpu tdie" | "cpu tctl" | "cpu (tdie)" => Some(1),
+        "cpu" => Some(2),
+        _ if lower.starts_with("cpu ")
+            && !lower.contains("vrm")
+            && !lower.contains("vr ")
+            && !lower.contains("soc")
+            && !lower.contains("fan")
+            && !lower.contains("distance")
+            && !lower.contains("tjmax")
+            && !lower.contains("margin") =>
+        {
+            Some(3)
+        }
+        _ => None,
+    }
+}
+
+/// Converts a floating-point `HWiNFO` temperature reading (Celsius or Fahrenheit)
+/// into a validated whole-degree Celsius value.
+fn hwinfo_temp_to_celsius(value: f64, unit: &str) -> Option<i16> {
+    if !value.is_finite() {
+        return None;
+    }
+    let celsius = if unit.trim().ends_with(['F', 'f']) {
+        (value - 32.0) * (5.0 / 9.0)
+    } else {
+        value
+    };
+    let rounded = celsius.round();
+    if !(f64::from(MIN_VALID_CPU_TEMP_C)..=f64::from(MAX_VALID_CPU_TEMP_C)).contains(&rounded) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rounded is finite and range-checked within 1..=130"
+    )]
+    Some(rounded as i16)
+}
+
+/// Reads a null-terminated ANSI/ASCII string from a fixed-size C byte buffer.
+fn cstr_lossy(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// Reads a little-endian `u32` at `offset` in `bytes`.
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+/// Reads a little-endian `f64` at `offset` in `bytes`.
+fn read_f64_le(bytes: &[u8], offset: usize) -> Option<f64> {
+    let end = offset.checked_add(8)?;
+    let slice: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(f64::from_le_bytes(slice))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,5 +945,85 @@ mod tests {
         };
         missing.pause();
         assert!(matches!(missing.nvml, NvmlState::MissingLibrary));
+    }
+
+    fn build_hwinfo_shm(signature: [u8; 4], readings: &[(u32, &str, &[u8], f64)]) -> Vec<u8> {
+        let reading_offset = 64_u32;
+        let reading_size = 316_u32;
+        let mut buf = vec![0_u8; reading_offset as usize + reading_size as usize * readings.len()];
+        buf[0..4].copy_from_slice(&signature);
+        buf[32..36].copy_from_slice(&reading_offset.to_le_bytes());
+        buf[36..40].copy_from_slice(&reading_size.to_le_bytes());
+        let count = u32::try_from(readings.len()).unwrap();
+        buf[40..44].copy_from_slice(&count.to_le_bytes());
+        for (idx, &(kind, label, unit, value)) in readings.iter().enumerate() {
+            let start = reading_offset as usize + idx * reading_size as usize;
+            let elem = &mut buf[start..start + reading_size as usize];
+            elem[0..4].copy_from_slice(&kind.to_le_bytes());
+            let label_bytes = label.as_bytes();
+            elem[12..12 + label_bytes.len()].copy_from_slice(label_bytes);
+            elem[268..268 + unit.len()].copy_from_slice(unit);
+            elem[284..292].copy_from_slice(&value.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_hwinfo_cpu_temp_prefers_tctl_tdie_and_converts_fahrenheit() {
+        let shm = build_hwinfo_shm(
+            *b"HWiS",
+            &[
+                (HWINFO_SENSOR_TYPE_TEMP, "GPU Temperature", b"\xb0C", 61.0),
+                (HWINFO_SENSOR_TYPE_TEMP, "CPU VRM", b"\xb0C", 75.0),
+                (
+                    HWINFO_SENSOR_TYPE_TEMP,
+                    "CPU Distance to TjMAX",
+                    b"\xb0C",
+                    35.0,
+                ),
+                (HWINFO_SENSOR_TYPE_TEMP, "Core Max", b"\xb0C", 54.0),
+                (HWINFO_SENSOR_TYPE_TEMP, "CPU (Tctl/Tdie)", b"\xb0C", 57.6),
+                (2, "CPU (Tctl/Tdie)", b"V", 1.25),
+            ],
+        );
+        let fahrenheit = build_hwinfo_shm(
+            *b"HWiS",
+            &[(HWINFO_SENSOR_TYPE_TEMP, "CPU Package", b"\xb0F", 140.0)],
+        );
+
+        assert_eq!(parse_hwinfo_cpu_temp_c(&shm), Some(58));
+        assert_eq!(parse_hwinfo_cpu_temp_c(&fahrenheit), Some(60));
+    }
+
+    #[test]
+    fn parse_hwinfo_cpu_temp_rejects_inactive_malformed_and_invalid_values() {
+        let inactive = build_hwinfo_shm(
+            *b"DEAD",
+            &[(HWINFO_SENSOR_TYPE_TEMP, "CPU (Tctl/Tdie)", b"C", 58.0)],
+        );
+        let valid = build_hwinfo_shm(
+            *b"HWiS",
+            &[(HWINFO_SENSOR_TYPE_TEMP, "CPU (Tctl/Tdie)", b"C", 58.0)],
+        );
+        let invalid_values = build_hwinfo_shm(
+            *b"HWiS",
+            &[
+                (HWINFO_SENSOR_TYPE_TEMP, "CPU Package", b"C", f64::NAN),
+                (HWINFO_SENSOR_TYPE_TEMP, "Core Max", b"C", f64::INFINITY),
+                (HWINFO_SENSOR_TYPE_TEMP, "CPU", b"C", 0.0),
+                (HWINFO_SENSOR_TYPE_TEMP, "CPU Tdie", b"C", 200.0),
+            ],
+        );
+        let mut small_elem = valid.clone();
+        small_elem[36..40].copy_from_slice(&100_u32.to_le_bytes());
+        let mut bad_offset = valid.clone();
+        bad_offset[32..36].copy_from_slice(&16_u32.to_le_bytes());
+
+        assert_eq!(parse_hwinfo_cpu_temp_c(&inactive), None);
+        assert_eq!(parse_hwinfo_cpu_temp_c(&valid[..20]), None);
+        assert_eq!(parse_hwinfo_cpu_temp_c(&valid[..valid.len() - 4]), None);
+        assert_eq!(parse_hwinfo_cpu_temp_c(&invalid_values), None);
+        assert_eq!(parse_hwinfo_cpu_temp_c(&small_elem), None);
+        assert_eq!(parse_hwinfo_cpu_temp_c(&bad_offset), None);
     }
 }
