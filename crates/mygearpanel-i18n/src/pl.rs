@@ -419,7 +419,8 @@ pub(crate) const PL: Strings = Strings {
     oled_metric_ram: "RAM",
     oled_metric_gpu_temp: "GPU",
     oled_metric_now_playing: "Pokazuj aktualnie odtwarzany utwór",
-    oled_stay_light_hint: "„Bateria” dotyczy podłączonego urządzenia, „CPU” i „RAM” pokazują obciążenie \
+    oled_stay_light_hint: "„Bateria” przełącza się między podłączonymi urządzeniami z baterią (z ikoną \
+                           urządzenia, gdy znanych jest więcej niż jedno), „CPU” i „RAM” pokazują obciążenie \
                            komputera, a „GPU” temperaturę karty NVIDIA. Gdy odtwarzacz gra lub jest \
                            wstrzymany, zastępuje je bieżący utwór.\nEkran jest czarny, gdy komputer jest \
                            zablokowany lub uśpiony oraz po wyłączeniu tej opcji.",

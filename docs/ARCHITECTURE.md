@@ -677,10 +677,18 @@ rebuilt after every change; nothing in the element tree is mutated by hand.
   artist names stay in memory and are omitted from logs and `Debug` output.
   Only enabled metrics are read: clock-only wakes once per minute,
   battery-only or now-playing-only redraws on events plus the 5-minute burn-in
-  shift without re-sampling CPU/RAM/GPU, and locking the desktop
-  (`WM_WTSSESSION_CHANGE`) or sleeping (`WM_POWERBROADCAST`) clears the OLED
-  to black, pauses all updates, releases telemetry and stops the media watcher
-  until unlock/resume.
+  shift without re-sampling CPU/RAM/GPU. When two or more connected devices
+  report a battery level and `OledMetric::DeviceBattery` is visible on an OLED
+  display (excluding displays currently showing a media track), the worker
+  cycles through them (`OLED_BATTERY_CYCLE_INTERVAL`, 5 s), drawing a compact
+  device icon (mouse, headset or keyboard, plus a 1-based index when multiple
+  known battery devices share a kind), skipping disconnected devices, reusing
+  the existing OLED poll wakeup when polled metrics are enabled, and keeping
+  the icon and number stable even when another known battery device sleeps
+  (falling back to `BAT` only when at most one battery device is known).
+  Locking the desktop (`WM_WTSSESSION_CHANGE`) or sleeping (`WM_POWERBROADCAST`)
+  clears the OLED to black, pauses all updates, releases telemetry and stops
+  the media watcher until unlock/resume.
   While the tab "Display" with the drawing of the display is in view
   (`Command::SetOledInView`), the worker also sends the page the picture it drew last
   (`Msg::OledChanged`), only when it is another one. That causes no telemetry, no
