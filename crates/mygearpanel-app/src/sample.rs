@@ -40,8 +40,8 @@ use crate::key_editor::KeysMsg;
 use crate::keyboard_page::LightsView;
 use crate::macros::{Macro, PlayMode};
 use crate::oled::{
-    OledConfig, OledMetric, OledNowPlaying, OledPicture, OledPlaybackState, OledSnapshot,
-    render_oled_frame_shifted,
+    OledBattery, OledConfig, OledMetric, OledNowPlaying, OledPicture, OledPlaybackState,
+    OledSnapshot, render_oled_frame_shifted,
 };
 use crate::pair_pick::PairsMsg;
 use crate::profiles::ProfileMsg;
@@ -944,7 +944,7 @@ fn oled_steps() -> Vec<Msg> {
     let device = keyboard_of_one_color().key;
     let snapshot = OledSnapshot {
         clock: Some((21, 30)),
-        device_battery_percent: Some(85),
+        device_battery: Some(OledBattery::Single(85)),
         cpu_load_percent: Some(24),
         ram_percent: Some(48),
         gpu_temp_c: Some(62),

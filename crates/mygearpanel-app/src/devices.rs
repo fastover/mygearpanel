@@ -88,9 +88,9 @@ use crate::keyboard_macros::KeyboardMacros;
 #[cfg(windows)]
 use crate::oled::OledPlaybackState;
 use crate::oled::{
-    NowPlayingScroll, OLED_BITMAP_LEN, OLED_SHIFT_INTERVAL, OLED_SHIFT_OFFSETS, OledCadence,
-    OledConfig, OledInterval, OledMetric, OledNowPlaying, OledPicture, OledSnapshot,
-    render_oled_frame_scrolled,
+    NowPlayingScroll, OLED_BATTERY_CYCLE_INTERVAL, OLED_BITMAP_LEN, OLED_SHIFT_INTERVAL,
+    OLED_SHIFT_OFFSETS, OledBattery, OledCadence, OledConfig, OledInterval, OledMetric,
+    OledNowPlaying, OledPicture, OledSnapshot, render_oled_frame_scrolled,
 };
 use crate::settings_store::{DeviceKey, SettingsStore};
 use crate::simulated::{SimulatedEnvironment, SimulatedMice};
@@ -1646,6 +1646,13 @@ pub struct Worker<E, S> {
     unsent_ups: Vec<u16>,
     /// Cached OS telemetry sample reused on event-only redraws between polls.
     last_telemetry: WorkerTelemetrySample,
+    /// Index of the connected battery device currently shown on OLED displays.
+    oled_battery_index: usize,
+    /// Next time to cycle the OLED battery slot when 2+ battery devices are connected.
+    oled_battery_cycle_due: Option<Instant>,
+    /// Whether `oled_battery_cycle_due` should wake the worker (only when no
+    /// active battery OLED slot is already polling OS telemetry).
+    oled_battery_cycle_wakes: bool,
     /// Whether Windows media controls are currently being watched.
     watching_media: bool,
     /// Whether starting the media watcher may be attempted again.
@@ -1748,6 +1755,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             may_listen: true,
             unsent_ups: Vec::new(),
             last_telemetry: WorkerTelemetrySample::default(),
+            oled_battery_index: 0,
+            oled_battery_cycle_due: None,
+            oled_battery_cycle_wakes: false,
             watching_media: false,
             may_watch_media: true,
             last_now_playing: None,
@@ -2065,6 +2075,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             self.retries.due,
             restart_ends,
             self.now_playing_scroll.map(NowPlayingScroll::next_due),
+            self.oled_battery_cycle_wakes
+                .then_some(self.oled_battery_cycle_due)
+                .flatten(),
         ]
         .into_iter()
         .chain(self.slots.iter().map(Slot::forget_at))
@@ -2123,6 +2136,9 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                     slot.clear_oled();
                 }
                 self.last_telemetry = WorkerTelemetrySample::default();
+                self.oled_battery_index = 0;
+                self.oled_battery_cycle_due = None;
+                self.oled_battery_cycle_wakes = false;
                 self.environment.release_telemetry();
                 self.stop_watching_media();
                 self.stop_asking();
@@ -3335,11 +3351,15 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
                 slot.oled_shift_due = None;
             }
             self.last_telemetry = WorkerTelemetrySample::default();
+            self.oled_battery_index = 0;
+            self.oled_battery_cycle_due = None;
+            self.oled_battery_cycle_wakes = false;
             self.environment.release_telemetry();
             self.stop_watching_media();
             return;
         }
         let has_active_media = self.sync_media_watcher(now);
+        let current_battery = self.sync_oled_battery_cycle(now, has_active_media);
         let mut any_needs_os_telemetry = false;
         let mut keep_cpu_load = false;
         let mut keep_gpu_temp = false;
@@ -3407,33 +3427,112 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
             let sampled = self.environment.sample_telemetry(request);
             merge_telemetry_sample(&mut self.last_telemetry, request, sampled);
         }
-        self.render_due_oled_slots(due_slots, now);
+        self.render_due_oled_slots(due_slots, current_battery, now);
     }
 
-    /// Returns the battery level an OLED display shows, in percent. A headset
-    /// shows its own only when no mouse is known: the display does not say
-    /// whose level it is.
-    fn oled_battery(&self) -> Option<u8> {
-        let has_mouse = self
-            .slots
-            .iter()
-            .any(|slot| slot.info.kind == mygearpanel_core::DeviceKind::Mouse);
-        self.slots
-            .iter()
-            .filter(|slot| !has_mouse || slot.info.kind != mygearpanel_core::DeviceKind::Headset)
-            .find(|slot| slot.connected && slot.battery.is_some())
-            .and_then(|slot| slot.battery.map(|battery| battery.percent))
+    /// Returns all connected devices that currently report a battery level,
+    /// with their OLED icon and same-kind index chosen from all known battery
+    /// devices (including sleeping or disconnected ones) so identities stay
+    /// stable when one device falls asleep.
+    fn oled_batteries(&self) -> Vec<OledBattery> {
+        let mut known_total = 0_usize;
+        let mut known_counts = [0_u8; 3];
+        for slot in &self.slots {
+            if slot.capabilities.battery || slot.battery.is_some() {
+                known_total += 1;
+                let idx = device_kind_slot(slot.info.kind);
+                known_counts[idx] = known_counts[idx].saturating_add(1);
+            }
+        }
+        let mut seen = [0_u8; 3];
+        let mut batteries = Vec::new();
+        for slot in &self.slots {
+            if !slot.capabilities.battery && slot.battery.is_none() {
+                continue;
+            }
+            let idx = device_kind_slot(slot.info.kind);
+            seen[idx] = seen[idx].saturating_add(1);
+            if !slot.connected {
+                continue;
+            }
+            let Some(battery) = slot.battery else {
+                continue;
+            };
+            if known_total <= 1 {
+                batteries.push(OledBattery::Single(battery.percent));
+            } else {
+                let same_kind_index = (known_counts[idx] > 1).then_some(seen[idx]);
+                batteries.push(OledBattery::Named {
+                    kind: slot.info.kind,
+                    same_kind_index,
+                    percent: battery.percent,
+                });
+            }
+        }
+        batteries
+    }
+
+    /// Advances the OLED battery cycling state when 2+ battery devices are
+    /// connected and at least one visible OLED display is showing battery
+    /// (excluding displays currently showing a media track). Reuses existing
+    /// poll wakeups when polled metrics are active and stops when fewer than
+    /// 2 battery devices are connected.
+    fn sync_oled_battery_cycle(
+        &mut self,
+        now: Instant,
+        has_active_media: bool,
+    ) -> Option<OledBattery> {
+        let mut any_battery_oled = false;
+        let mut any_polled_battery_oled = false;
+        for slot in &self.slots {
+            if !slot.connected || slot.device.is_none() || slot.capabilities.oled.is_none() {
+                continue;
+            }
+            if let Some(config) = self.oled_configs.get(&slot.key)
+                && config.enabled
+                && config.contains(OledMetric::DeviceBattery)
+                && !(has_active_media && config.contains(OledMetric::NowPlaying))
+            {
+                any_battery_oled = true;
+                if matches!(config.cadence(), OledCadence::Poll(_)) {
+                    any_polled_battery_oled = true;
+                }
+            }
+        }
+        let batteries = self.oled_batteries();
+        if !any_battery_oled || batteries.len() < 2 {
+            self.oled_battery_index = 0;
+            self.oled_battery_cycle_due = None;
+            self.oled_battery_cycle_wakes = false;
+            return batteries.into_iter().next();
+        }
+        self.oled_battery_cycle_wakes = !any_polled_battery_oled;
+        if self.oled_battery_cycle_due.is_some_and(|due| now >= due) {
+            self.oled_battery_index = (self.oled_battery_index + 1) % batteries.len();
+            self.oled_battery_cycle_due = Some(now + OLED_BATTERY_CYCLE_INTERVAL);
+            self.mark_battery_oleds_dirty();
+        } else {
+            self.oled_battery_index %= batteries.len();
+            if self.oled_battery_cycle_due.is_none() {
+                self.oled_battery_cycle_due = Some(now + OLED_BATTERY_CYCLE_INTERVAL);
+            }
+        }
+        Some(batteries[self.oled_battery_index])
     }
 
     /// Renders and sends updated OLED frames for each due slot, dropping any
     /// keyboard handle whose write fails with a link error.
-    fn render_due_oled_slots(&mut self, due_slots: Vec<(usize, bool, OledCadence)>, now: Instant) {
-        let battery_percent = self.oled_battery();
+    fn render_due_oled_slots(
+        &mut self,
+        due_slots: Vec<(usize, bool, OledCadence)>,
+        device_battery: Option<OledBattery>,
+        now: Instant,
+    ) {
         let snapshot = OledSnapshot {
             gpu_temp_c: self.last_telemetry.gpu_temp_c,
             cpu_load_percent: self.last_telemetry.cpu_load_percent,
             ram_percent: self.last_telemetry.ram_percent,
-            device_battery_percent: battery_percent,
+            device_battery,
             clock: self.last_telemetry.clock.map(|(h, m, _)| (h, m)),
             now_playing: self.last_now_playing.clone(),
         };
@@ -3669,6 +3768,15 @@ impl<E: Environment, S: FnMut(Msg) -> bool> Worker<E, S> {
         for failure in over {
             self.report(Msg::FailureOver(failure));
         }
+    }
+}
+
+/// Maps a [`mygearpanel_core::DeviceKind`] to an index in a 3-element array.
+const fn device_kind_slot(kind: mygearpanel_core::DeviceKind) -> usize {
+    match kind {
+        mygearpanel_core::DeviceKind::Mouse => 0,
+        mygearpanel_core::DeviceKind::Headset => 1,
+        mygearpanel_core::DeviceKind::Keyboard => 2,
     }
 }
 
@@ -9603,18 +9711,176 @@ mod tests {
     }
 
     #[test]
-    fn oled_battery_is_of_the_mouse_also_while_it_sleeps() {
+    fn oled_batteries_keep_device_icon_and_index_while_another_device_sleeps() {
         let dir = TempDir::new("headset-oled-battery");
         let (mouse, _script) = ScriptedDevice::boxed(Connection::Wireless, &[]);
         let (mut harness, _state) = headset_harness(&dir);
-        assert_eq!(harness.worker.oled_battery(), Some(90), "only a headset");
+        assert_eq!(
+            harness.worker.oled_batteries(),
+            vec![OledBattery::Single(90)],
+            "only one battery device known"
+        );
 
         harness.will_find(vec![mouse]);
         harness.device_arrives_at(Duration::from_secs(5));
-        assert_eq!(harness.worker.oled_battery(), Some(80));
+        assert_eq!(
+            harness.worker.oled_batteries(),
+            vec![
+                OledBattery::Named {
+                    kind: mygearpanel_core::DeviceKind::Headset,
+                    same_kind_index: None,
+                    percent: 90,
+                },
+                OledBattery::Named {
+                    kind: mygearpanel_core::DeviceKind::Mouse,
+                    same_kind_index: None,
+                    percent: 80,
+                },
+            ]
+        );
+        // When the mouse falls asleep, the headset keeps its device icon rather
+        // than reverting to unnamed `BAT`.
         harness.worker.mark_disconnected(1);
+        assert_eq!(
+            harness.worker.oled_batteries(),
+            vec![OledBattery::Named {
+                kind: mygearpanel_core::DeviceKind::Headset,
+                same_kind_index: None,
+                percent: 90,
+            }]
+        );
 
-        assert_eq!(harness.worker.oled_battery(), None);
+        // With a second mouse known, sleeping mouse 1 keeps mouse 2 numbered 2.
+        let (second_mouse, _script2) =
+            ScriptedDevice::boxed_with_id(0x40AA, Connection::Wireless, &[]);
+        harness.will_find(vec![second_mouse]);
+        harness.device_arrives_at(Duration::from_secs(10));
+        assert_eq!(
+            harness.worker.oled_batteries(),
+            vec![
+                OledBattery::Named {
+                    kind: mygearpanel_core::DeviceKind::Headset,
+                    same_kind_index: None,
+                    percent: 90,
+                },
+                OledBattery::Named {
+                    kind: mygearpanel_core::DeviceKind::Mouse,
+                    same_kind_index: Some(2),
+                    percent: 80,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn oled_battery_cycles_when_two_devices_connected_and_pauses_on_media_or_lock() {
+        let dir = TempDir::new("oled-battery-cycle");
+        let (mouse, _script) = ScriptedDevice::boxed(Connection::Wireless, &[]);
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        let (mut harness, _state) = headset_harness(&dir);
+        harness.will_find(vec![mouse, keyboard]);
+        harness.device_arrives_at(Duration::from_secs(1));
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![
+                        crate::oled::OledMetric::DeviceBattery,
+                        crate::oled::OledMetric::NowPlaying,
+                    ],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+        assert_eq!(oled.frames().len(), 1);
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(OLED_BATTERY_CYCLE_INTERVAL))
+        );
+
+        // After 5 s it advances to the second device and draws a different frame.
+        harness.turn_at(Duration::from_secs(7));
+        assert_eq!(oled.frames().len(), 2);
+        assert_ne!(oled.frames()[0], oled.frames()[1]);
+
+        // While a media track is shown on this OLED, battery cycling stops so
+        // no 5 s timer wakes the worker for nothing.
+        harness.worker.environment.media_track = Some(OledNowPlaying {
+            title: "Short".to_owned(),
+            artist: "Artist".to_owned(),
+            state: crate::oled::OledPlaybackState::Playing,
+        });
+        harness.turn_at(Duration::from_secs(8));
+        assert_eq!(harness.worker.oled_battery_cycle_due, None);
+        assert!(!harness.worker.oled_battery_cycle_wakes);
+
+        // When media stops, battery cycling resumes; locking clears it again.
+        harness.worker.environment.media_track = None;
+        harness.turn_at(Duration::from_secs(9));
+        assert!(harness.worker.oled_battery_cycle_due.is_some());
+
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Locked))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(10));
+        assert_eq!(harness.worker.oled_battery_cycle_due, None);
+
+        // Disconnecting the mouse drops back to 1 connected battery device with
+        // no cycling timer.
+        harness
+            .commands
+            .send(Command::SetSession(SessionState::Active))
+            .unwrap();
+        harness.worker.mark_disconnected(1);
+        harness.turn_at(Duration::from_secs(11));
+        assert_eq!(harness.worker.oled_battery_cycle_due, None);
+    }
+
+    #[test]
+    fn oled_battery_cycle_reuses_polled_wakeup_without_extra_timer() {
+        let dir = TempDir::new("oled-battery-cycle-polled");
+        let (mouse, _script) = ScriptedDevice::boxed(Connection::Wireless, &[]);
+        let (keyboard, oled) = FakeOledKeyboard::boxed();
+        let (mut harness, _state) = headset_harness(&dir);
+        harness.set_telemetry(WorkerTelemetrySample {
+            cpu_load_percent: Some(25),
+            ..WorkerTelemetrySample::default()
+        });
+        harness.will_find(vec![mouse, keyboard]);
+        harness.device_arrives_at(Duration::from_secs(1));
+
+        harness
+            .commands
+            .send(Command::SetOled(
+                OLED_KEY,
+                crate::oled::OledConfig::new(
+                    true,
+                    crate::oled::OledInterval::Ms2000,
+                    vec![
+                        crate::oled::OledMetric::DeviceBattery,
+                        crate::oled::OledMetric::CpuLoad,
+                    ],
+                ),
+            ))
+            .unwrap();
+        harness.turn_at(Duration::from_secs(2));
+        assert!(!harness.worker.oled_battery_cycle_wakes);
+        assert_eq!(
+            wait_timeouts(&harness).last(),
+            Some(&Some(Duration::from_secs(2)))
+        );
+        let initial_frames = oled.frames().len();
+
+        harness.turn_at(Duration::from_secs(4));
+        harness.turn_at(Duration::from_secs(6));
+        harness.turn_at(Duration::from_secs(8));
+        assert!(oled.frames().len() > initial_frames);
+        assert!(!harness.worker.oled_battery_cycle_wakes);
     }
 
     #[test]
