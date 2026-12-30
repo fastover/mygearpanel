@@ -419,11 +419,12 @@ pub(crate) const PL: Strings = Strings {
     oled_metric_ram: "RAM",
     oled_metric_gpu_temp: "GPU",
     oled_metric_now_playing: "Pokazuj aktualnie odtwarzany utwór",
-    oled_stay_light_hint: "„Bateria” przełącza się między podłączonymi urządzeniami z baterią (z ikoną \
-                           urządzenia, gdy znanych jest więcej niż jedno), „CPU” i „RAM” pokazują obciążenie \
-                           komputera, a „GPU” temperaturę karty NVIDIA. Gdy odtwarzacz gra lub jest \
-                           wstrzymany, zastępuje je bieżący utwór.\nEkran jest czarny, gdy komputer jest \
-                           zablokowany lub uśpiony oraz po wyłączeniu tej opcji.",
+    oled_stay_light_hint: "Zegar pokazuje godzinę, ikona baterii lub urządzenia przełącza się między \
+                           podłączonymi urządzeniami z baterią (z ikoną urządzenia, gdy znanych jest \
+                           więcej niż jedno), układ pokazuje obciążenie CPU, kość pamięci — użycie RAM, \
+                           a termometr — temperaturę karty NVIDIA. Gdy odtwarzacz gra lub jest wstrzymany, \
+                           zastępuje je bieżący utwór.\nEkran jest czarny, gdy komputer jest zablokowany \
+                           lub uśpiony oraz po wyłączeniu tej opcji.",
     keyboard_in_control: "Klawiatura steruje się sama.",
     take_control: "Przejmij sterowanie",
     controlled_by: "Sterowanie klawiaturą",

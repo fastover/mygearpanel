@@ -1,8 +1,8 @@
 //! 128×40 monochrome OLED display configuration and bitmap renderer.
 //!
-//! Pure safe Rust with a compact built-in 5×7 pixel font and zero external
-//! crates. Produces row-major MSB-first 640-byte monochrome bitmaps (`1` =
-//! lit pixel).
+//! Pure safe Rust with a compact built-in 5×7 pixel font, 7-pixel-tall metric
+//! icons and zero external crates. Produces row-major MSB-first 640-byte
+//! monochrome bitmaps (`1` = lit pixel).
 
 use std::fmt;
 use std::str::FromStr;
@@ -92,13 +92,13 @@ const ELLIPSIS_GLYPH: char = '\u{2026}';
 pub enum OledMetric {
     /// Local wall-clock time (`HH:MM`).
     Clock,
-    /// Battery level of a connected MyGearPanel device (`BAT 85%`).
+    /// Battery level of a connected MyGearPanel device (`85%`).
     DeviceBattery,
-    /// Overall CPU utilization (`CPU 24%`).
+    /// Overall CPU utilization (`24%`).
     CpuLoad,
-    /// Physical memory usage (`RAM 48%`).
+    /// Physical memory usage (`48%`).
     RamUsage,
-    /// NVIDIA GPU temperature (`GPU 62°C`).
+    /// NVIDIA GPU temperature (`62°C`).
     GpuTemp,
     /// Currently playing media track from Windows media controls.
     NowPlaying,
@@ -371,7 +371,8 @@ impl fmt::Debug for OledNowPlaying {
 /// Battery value displayed in the OLED battery slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OledBattery {
-    /// Only one battery device is known: rendered as `BAT 85%`.
+    /// Only one battery device is known: rendered with the battery icon and
+    /// percentage.
     Single(u8),
     /// One of two or more known battery devices: rendered with a small device
     /// icon (mouse, headset or keyboard), an optional 1-based index when
@@ -585,12 +586,7 @@ fn render_into_bitmap(
             bottom.draw(&mut canvas, shift(x_bottom, dx), shift(25, dy), 1);
         }
         many => {
-            // Subtle vertical divider between the two 62-pixel columns.
-            let divider_x = shift(63, dx);
-            for y in 4..36 {
-                canvas.set_pixel_signed(divider_x, shift(y, dy));
-            }
-            let slots = [(2, 6), (66, 6), (2, 24), (66, 24)];
+            let slots = [(6, 6), (70, 6), (6, 24), (70, 24)];
             for (cell, (x, y)) in many.iter().zip(slots) {
                 cell.draw(&mut canvas, shift(x, dx), shift(y, dy), 1);
             }
@@ -763,6 +759,20 @@ struct OledIcon {
     rows: [u16; GLYPH_HEIGHT],
 }
 
+/// 7×7 clock icon (round face with 12-to-3 hands).
+const CLOCK_ICON: OledIcon = OledIcon {
+    width: 7,
+    rows: [
+        0b001_1100, 0b010_0010, 0b100_1001, 0b100_1101, 0b100_0001, 0b010_0010, 0b001_1100,
+    ],
+};
+
+/// 9×7 battery cell icon (horizontal outline, charge bar and positive terminal).
+const BATTERY_ICON: OledIcon = OledIcon {
+    width: 9,
+    rows: [0x000, 0x1FE, 0x103, 0x17B, 0x103, 0x1FE, 0x000],
+};
+
 /// 7×7 mouse icon (buttons, scroll wheel and body).
 const MOUSE_ICON: OledIcon = OledIcon {
     width: 7,
@@ -793,6 +803,29 @@ const KEYBOARD_ICON: OledIcon = OledIcon {
     ],
 };
 
+/// 9×7 CPU chip icon (package, inner die and pins on all four sides).
+const CPU_ICON: OledIcon = OledIcon {
+    width: 9,
+    rows: [0x054, 0x0FE, 0x183, 0x0BA, 0x183, 0x0FE, 0x054],
+};
+
+/// 9×7 RAM module icon (PCB, two memory chips and notched bottom contacts).
+const RAM_ICON: OledIcon = OledIcon {
+    width: 9,
+    rows: [0x000, 0x1FF, 0x16D, 0x16D, 0x1FF, 0x0EE, 0x000],
+};
+
+/// 7×7 thermometer icon for NVIDIA GPU temperature.
+const GPU_ICON: OledIcon = OledIcon {
+    width: 7,
+    rows: [
+        0b011_1000, 0b010_1011, 0b010_1000, 0b011_1010, 0b111_1100, 0b111_1100, 0b011_1000,
+    ],
+};
+
+/// Default horizontal gap between an icon and its value text, in unscaled pixels.
+const ICON_TEXT_GAP: usize = 3;
+
 /// One formatted OLED metric cell: an optional leading icon (with its gap to
 /// the text in unscaled pixels) and text.
 struct OledCell {
@@ -803,6 +836,13 @@ struct OledCell {
 impl OledCell {
     fn text_only(text: String) -> Self {
         Self { icon: None, text }
+    }
+
+    fn with_icon(icon: OledIcon, text: String) -> Self {
+        Self {
+            icon: Some((icon, ICON_TEXT_GAP)),
+            text,
+        }
     }
 
     fn width(&self, scale: usize) -> usize {
@@ -831,14 +871,16 @@ const fn device_kind_icon(kind: DeviceKind) -> OledIcon {
     }
 }
 
-/// Formats the battery metric cell: `BAT --%` when none is connected,
-/// `BAT 85%` when only one battery device is known, or a device icon plus
-/// optional same-kind index and percentage when multiple battery devices are
-/// known.
+/// Formats the battery metric cell: the battery icon plus `--%` when none is
+/// connected or `85%` when only one battery device is known, or a device icon
+/// plus optional same-kind index and percentage when multiple battery devices
+/// are known.
 fn format_battery_cell(battery: Option<OledBattery>) -> OledCell {
     match battery {
-        None => OledCell::text_only("BAT --%".to_owned()),
-        Some(OledBattery::Single(percent)) => OledCell::text_only(format!("BAT {percent}%")),
+        None => OledCell::with_icon(BATTERY_ICON, "--%".to_owned()),
+        Some(OledBattery::Single(percent)) => {
+            OledCell::with_icon(BATTERY_ICON, format!("{percent}%"))
+        }
         Some(OledBattery::Named {
             kind,
             same_kind_index,
@@ -850,35 +892,45 @@ fn format_battery_cell(battery: Option<OledBattery>) -> OledCell {
                     icon: Some((icon, 1)),
                     text: format!("{index} {percent}%"),
                 },
-                None => OledCell {
-                    icon: Some((icon, 3)),
-                    text: format!("{percent}%"),
-                },
+                None => OledCell::with_icon(icon, format!("{percent}%")),
             }
         }
     }
 }
 
-/// Formats one metric value compactly for a 62-pixel OLED column.
+/// Formats one metric as its monochrome icon and compact value for a 62-pixel
+/// OLED column.
 fn format_metric_cell(metric: OledMetric, snapshot: &OledSnapshot) -> OledCell {
     match metric {
-        OledMetric::Clock => OledCell::text_only(match snapshot.clock {
-            Some((hour, minute)) => format!("{hour:02}:{minute:02}"),
-            None => "--:--".to_owned(),
-        }),
+        OledMetric::Clock => OledCell::with_icon(
+            CLOCK_ICON,
+            match snapshot.clock {
+                Some((hour, minute)) => format!("{hour:02}:{minute:02}"),
+                None => "--:--".to_owned(),
+            },
+        ),
         OledMetric::DeviceBattery => format_battery_cell(snapshot.device_battery),
-        OledMetric::CpuLoad => OledCell::text_only(match snapshot.cpu_load_percent {
-            Some(percent) => format!("CPU {percent}%"),
-            None => "CPU --%".to_owned(),
-        }),
-        OledMetric::RamUsage => OledCell::text_only(match snapshot.ram_percent {
-            Some(percent) => format!("RAM {percent}%"),
-            None => "RAM --%".to_owned(),
-        }),
-        OledMetric::GpuTemp => OledCell::text_only(match snapshot.gpu_temp_c {
-            Some(temp) => format!("GPU {temp}°C"),
-            None => "GPU --°C".to_owned(),
-        }),
+        OledMetric::CpuLoad => OledCell::with_icon(
+            CPU_ICON,
+            match snapshot.cpu_load_percent {
+                Some(percent) => format!("{percent}%"),
+                None => "--%".to_owned(),
+            },
+        ),
+        OledMetric::RamUsage => OledCell::with_icon(
+            RAM_ICON,
+            match snapshot.ram_percent {
+                Some(percent) => format!("{percent}%"),
+                None => "--%".to_owned(),
+            },
+        ),
+        OledMetric::GpuTemp => OledCell::with_icon(
+            GPU_ICON,
+            match snapshot.gpu_temp_c {
+                Some(temp) => format!("{temp}°C"),
+                None => "--°C".to_owned(),
+            },
+        ),
         OledMetric::NowPlaying => OledCell::text_only(String::new()),
     }
 }
@@ -1454,6 +1506,70 @@ mod tests {
                     pair[0], pair[1],
                     "layout {metrics:?} did not move between consecutive shift steps"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn oled_icon_bitmaps_are_non_empty_within_bounds_and_distinct() {
+        let icons = [
+            CLOCK_ICON,
+            BATTERY_ICON,
+            MOUSE_ICON,
+            HEADSET_ICON,
+            KEYBOARD_ICON,
+            CPU_ICON,
+            RAM_ICON,
+            GPU_ICON,
+        ];
+        for (i, icon) in icons.iter().enumerate() {
+            assert!(
+                icon.rows.iter().any(|&bits| bits != 0),
+                "icon {i} has no lit pixels"
+            );
+            assert!(
+                icon.rows.iter().all(|&bits| bits < (1 << icon.width)),
+                "icon {i} exceeds its {}-pixel width",
+                icon.width
+            );
+            for (j, other) in icons.iter().enumerate() {
+                if i != j {
+                    assert_ne!(icon, other, "icons {i} and {j} must differ");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_metric_scales_icon_and_value_without_clipping() {
+        let snapshot = OledSnapshot {
+            gpu_temp_c: Some(105),
+            cpu_load_percent: Some(100),
+            ram_percent: Some(100),
+            device_battery: Some(OledBattery::Named {
+                kind: DeviceKind::Keyboard,
+                same_kind_index: Some(2),
+                percent: 100,
+            }),
+            clock: Some((23, 59)),
+            now_playing: None,
+        };
+        for metric in [
+            OledMetric::Clock,
+            OledMetric::DeviceBattery,
+            OledMetric::CpuLoad,
+            OledMetric::RamUsage,
+            OledMetric::GpuTemp,
+        ] {
+            let config = OledConfig::new(true, OledInterval::Ms2000, vec![metric]);
+            let cell = format_metric_cell(metric, &snapshot);
+            assert!(
+                cell.width(2) + 4 <= OLED_WIDTH,
+                "single metric {metric:?} should fit at 2x scale"
+            );
+            for &(dx, dy) in &OLED_SHIFT_OFFSETS {
+                let bitmap = render_into_bitmap(&config, &snapshot, dx, dy, None);
+                assert_eq!(bitmap.clipped, 0);
             }
         }
     }
